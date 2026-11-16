@@ -1,0 +1,28 @@
+media_album_s3.file_proxy:
+  path: '/media/secure/{fid}'
+  defaults:
+    _controller: '\Drupal\media_album_s3\Controller\FileProxyController::serve'
+    _title: 'Secure media'
+  requirements:
+    fid: '\d+'
+    _custom_access: '\Drupal\media_album_s3\Controller\FileProxyController::access'
+  methods: [GET, HEAD]
+
+media_album_s3.style_proxy:
+  path: '/media/secure/style/{image_style}/{fid}'
+  defaults:
+    _controller: '\Drupal\media_album_s3\Controller\ImageStyleProxyController::serve'
+    _title: 'Secure image style'
+  requirements:
+    image_style: '[a-zA-Z0-9_]+'
+    fid: '\d+'
+    _custom_access: '\Drupal\media_album_s3\Controller\ImageStyleProxyController::access'
+  methods: [GET, HEAD]
+
+media_album_s3.settings:
+  path: '/admin/config/media/media-album-s3'
+  defaults:
+    _form: '\Drupal\media_album_s3\Form\MediaAlbumS3SettingsForm'
+    _title: 'Media Album S3'
+  requirements:
+    _permission: 'administer media album s3'

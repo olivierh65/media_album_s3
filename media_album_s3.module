@@ -1,2 +1,239 @@
 <?php
 
+/**
+ * @file
+ * Media Album S3 hooks.
+ */
+
+use Aws\S3\S3Client;
+use Drupal\Core\StreamWrapper\StreamWrapperManager;
+use Drupal\image\Controller\ImageStyleDownloadController;
+use Drupal\image\ImageStyleInterface;
+use Drupal\media_album_s3\Service\ThumbnailStorage;
+
+/**
+ * Prefixes albumav upload keys and removes the unsupported public ACL.
+ *
+ * S3fsFileService builds the object key from root_folder + URI target and
+ * only knows the public/private folders. For albumav://, it therefore writes
+ * root/thumbnails/... instead of root/albumav/thumbnails/.... The stream
+ * wrapper adds the prefix itself, but direct putObject() calls (GD image
+ * derivatives, FileRepository, media_drop, video thumbnails) do not.
+ *
+ * S3fsFileService also adds ACL public-read when the destination scheme is
+ * not private. albumav is private by design, and the provider does not
+ * support ACLs, so remove the ACL entirely and let the bucket default apply.
+ */
+function media_album_s3_s3fs_upload_params_alter(array &$params) {
+  if (!isset($params['Key']) || $params['Key'] === '') {
+    return;
+  }
+
+  $params['Key'] = _media_album_s3_normalize_albumav_key($params['Key']);
+  if (_media_album_s3_is_albumav_s3_key($params['Key'])) {
+    unset($params['ACL']);
+  }
+}
+
+/**
+ * Prefixes albumav copy keys and removes the unsupported public ACL.
+ */
+function media_album_s3_s3fs_copy_params_alter(array &$params, array $key_paths) {
+  $from_key = $key_paths['from_key'] ?? '';
+  $to_key = $key_paths['to_key'] ?? '';
+  if ($to_key === '') {
+    return;
+  }
+
+  $new_to_key = _media_album_s3_normalize_albumav_key($to_key);
+  $new_from_key = $from_key !== '' ? _media_album_s3_normalize_albumav_key($from_key) : '';
+  if ($new_to_key !== $to_key) {
+    $params['Key'] = $new_to_key;
+  }
+  if ($new_from_key !== '' && $new_from_key !== $from_key) {
+    $bucket = (string) \Drupal::config('s3fs.settings')->get('bucket');
+    if ($bucket !== '') {
+      $copy_source = $bucket . '/' . $new_from_key;
+      $params['CopySource'] = class_exists(S3Client::class)
+        ? S3Client::encodeKey($copy_source)
+        : str_replace('%2F', '/', rawurlencode($copy_source));
+    }
+  }
+  if (
+    _media_album_s3_is_albumav_s3_key($new_to_key)
+    || ($new_from_key !== '' && _media_album_s3_is_albumav_s3_key($new_from_key))
+  ) {
+    unset($params['ACL']);
+  }
+}
+
+/**
+ * Adds the albumav/ prefix to keys built by S3fsFileService.
+ *
+ * Keys already under albumav/, s3fs-public/ or s3fs-private/ are untouched.
+ * Keys outside root_folder (another bucket) are also untouched.
+ */
+function _media_album_s3_normalize_albumav_key(string $key): string {
+  $key = ltrim(str_replace('\\', '/', $key), '/');
+  if ($key === '') {
+    return $key;
+  }
+
+  $config = \Drupal::config('s3fs.settings');
+  $root = trim((string) $config->get('root_folder'), '/\\');
+  $root_prefix = $root !== '' ? $root . '/' : '';
+  if ($root_prefix !== '' && !str_starts_with($key, $root_prefix)) {
+    return $key;
+  }
+
+  $relative = substr($key, strlen($root_prefix));
+  if ($relative === '') {
+    return $key;
+  }
+
+  $public = trim((string) $config->get('public_folder'), '/') ?: 's3fs-public';
+  $private = trim((string) $config->get('private_folder'), '/') ?: 's3fs-private';
+  foreach (['albumav', $public, $private] as $folder) {
+    if ($relative === $folder || str_starts_with($relative, $folder . '/')) {
+      return $key;
+    }
+  }
+
+  return $root_prefix . 'albumav/' . $relative;
+}
+
+/**
+ * Checks whether an S3 object key belongs to the albumav prefix.
+ */
+function _media_album_s3_is_albumav_s3_key(string $key): bool {
+  $key = ltrim(str_replace('\\', '/', $key), '/');
+  $root = trim((string) \Drupal::config('s3fs.settings')->get('root_folder'), '/\\');
+  $prefix = $root !== '' ? $root . '/albumav/' : 'albumav/';
+
+  return str_starts_with($key, $prefix);
+}
+
+/**
+ * Grants access to local album thumbnails stored in private://.
+ */
+function media_album_s3_file_download($uri) {
+  $source_uri = _media_album_s3_local_thumbnail_source_uri($uri);
+  if ($source_uri === NULL) {
+    return NULL;
+  }
+
+  $files = \Drupal::entityTypeManager()
+    ->getStorage('file')
+    ->loadByProperties(['uri' => $source_uri]);
+  $file = $files ? reset($files) : NULL;
+  if (!$file) {
+    return -1;
+  }
+
+  $access = \Drupal::service('media_album_s3.album_access')
+    ->thumbnailFileAccess($file, \Drupal::currentUser());
+  if (!$access->isAllowed()) {
+    return -1;
+  }
+
+  $headers = [
+    'Content-Type' => \Drupal::service('file.mime_type.guesser')->guessMimeType($source_uri) ?: 'application/octet-stream',
+    'Cache-Control' => 'private, max-age=0, must-revalidate',
+    'X-Robots-Tag' => 'noindex, nofollow',
+  ];
+
+  $size = @filesize($source_uri);
+  if ($size !== FALSE) {
+    $headers['Content-Length'] = (string) $size;
+  }
+
+  return $headers;
+}
+
+/**
+ * Resolves a local private:// thumbnail or derivative URI to its source file.
+ *
+ * This intentionally accepts any private:// file, not only the module's
+ * albumav_thumbnails directory, so existing media thumbnails keep working.
+ * The caller must still prove that the file is referenced by a media
+ * "thumbnail" field before granting access.
+ */
+function _media_album_s3_local_thumbnail_source_uri($uri): ?string {
+  if (StreamWrapperManager::getScheme($uri) !== 'private') {
+    return NULL;
+  }
+
+  $target = StreamWrapperManager::getTarget($uri);
+  if ($target === FALSE || $target === '') {
+    return NULL;
+  }
+
+  if (!str_starts_with($target, 'styles/')) {
+    return $uri;
+  }
+
+  $parts = explode('/', $target);
+  if (($parts[2] ?? '') !== 'private') {
+    return NULL;
+  }
+
+  $source_target = implode('/', array_slice($parts, 3));
+  if ($source_target === '') {
+    return NULL;
+  }
+
+  $source_uri = 'private://' . $source_target;
+  if (!file_exists($source_uri)) {
+    $converted_uri = ImageStyleDownloadController::getUriWithoutConvertedExtension($source_uri);
+    if ($converted_uri !== $source_uri && file_exists($converted_uri)) {
+      $source_uri = $converted_uri;
+    }
+  }
+
+  return $source_uri;
+}
+
+/**
+ * Deletes local derivatives when image styles are flushed.
+ */
+function media_album_s3_image_style_flush(ImageStyleInterface $style, $path = NULL) {
+  $file_system = \Drupal::service('file_system');
+
+  if ($path !== NULL) {
+    $core_uri = $style->buildUri($path);
+    $target = StreamWrapperManager::getTarget($core_uri);
+    if ($target === FALSE || $target === '') {
+      return;
+    }
+
+    $local_uri = 'private://' . ThumbnailStorage::LOCAL_THUMBNAIL_DIRECTORY . '/' . $target;
+    if (file_exists($local_uri)) {
+      try {
+        $file_system->delete($local_uri);
+      }
+      catch (\Exception $e) {
+        // Ignore failed deletes, like core image_style_flush().
+      }
+    }
+    return;
+  }
+
+  $directory = 'private://' . ThumbnailStorage::LOCAL_THUMBNAIL_DIRECTORY . '/styles/' . $style->id();
+  if (file_exists($directory)) {
+    try {
+      $file_system->deleteRecursive($directory);
+    }
+    catch (\Exception $e) {
+      // Ignore failed deletes, like core image_style_flush().
+    }
+  }
+}
+
+/**
+ * Replaces the contrib video thumbnail plugin for album-aware storage.
+ */
+function media_album_s3_media_thumbnails_media_thumbnail_info_alter(array &$definitions) {
+  if (isset($definitions['media_album_s3_video_thumbnail'])) {
+    unset($definitions['media_thumbnail_video']);
+  }
+}

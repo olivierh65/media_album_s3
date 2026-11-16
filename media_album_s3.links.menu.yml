@@ -1,0 +1,5 @@
+media_album_s3.settings:
+  title: 'Media Album S3'
+  description: 'Configure album thumbnail storage.'
+  parent: system.admin_config_media
+  route_name: media_album_s3.settings

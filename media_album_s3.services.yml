@@ -3,3 +3,9 @@ services:
     class: Drupal\media_album_s3\StreamWrapper\AlbumsStream
     tags:
       - { name: stream_wrapper, scheme: albumav }
+  media_album_s3.album_access:
+    class: Drupal\media_album_s3\Access\AlbumMediaAccess
+    arguments: ['@entity_type.manager', '@entity_field.manager']
+  media_album_s3.thumbnail_storage:
+    class: Drupal\media_album_s3\Service\ThumbnailStorage
+    arguments: ['@config.factory']

@@ -1,0 +1,16 @@
+<?php
+
+/**
+ * @file
+ * Install, update and uninstall functions for media_album_s3.
+ */
+
+/**
+ * Create the default settings for existing installations.
+ */
+function media_album_s3_update_10001() {
+  $config = \Drupal::configFactory()->getEditable('media_album_s3.settings');
+  if ($config->get('thumbnail_storage') === NULL) {
+    $config->set('thumbnail_storage', 'local')->save();
+  }
+}
