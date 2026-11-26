@@ -6,7 +6,9 @@
  */
 
 use Aws\S3\S3Client;
+use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\StreamWrapper\StreamWrapperManager;
+use Drupal\file\FileInterface;
 use Drupal\image\Controller\ImageStyleDownloadController;
 use Drupal\image\ImageStyleInterface;
 use Drupal\media_album_s3\Service\ThumbnailStorage;
@@ -15,22 +17,26 @@ use Drupal\media_album_s3\Service\ThumbnailStorage;
  * Prefixes albumav upload keys and removes the unsupported public ACL.
  *
  * S3fsFileService builds the object key from root_folder + URI target and
- * only knows the public/private folders. For albumav://, it therefore writes
- * root/thumbnails/... instead of root/albumav/thumbnails/.... The stream
- * wrapper adds the prefix itself, but direct putObject() calls (GD image
- * derivatives, FileRepository, media_drop, video thumbnails) do not.
+ * only knows the public/private folders. Direct putObject() calls (GD image
+ * derivatives, FileRepository, media_drop, video thumbnails) may therefore
+ * write a bare taxonomy key (AlbumsAV/...) without the key_prefix. The
+ * stream wrapper adds the prefix itself; this hook normalizes the remaining
+ * paths.
  *
  * S3fsFileService also adds ACL public-read when the destination scheme is
  * not private. albumav is private by design, and the provider does not
  * support ACLs, so remove the ACL entirely and let the bucket default apply.
+ * Rewritten keys are exactly the albumav direct uploads (public/private keys
+ * are never rewritten), so "rewritten" is the ACL criterion.
  */
 function media_album_s3_s3fs_upload_params_alter(array &$params) {
   if (!isset($params['Key']) || $params['Key'] === '') {
     return;
   }
 
-  $params['Key'] = _media_album_s3_normalize_albumav_key($params['Key']);
-  if (_media_album_s3_is_albumav_s3_key($params['Key'])) {
+  $new_key = _media_album_s3_normalize_albumav_key($params['Key']);
+  if ($new_key !== $params['Key']) {
+    $params['Key'] = $new_key;
     unset($params['ACL']);
   }
 }
@@ -49,6 +55,7 @@ function media_album_s3_s3fs_copy_params_alter(array &$params, array $key_paths)
   $new_from_key = $from_key !== '' ? _media_album_s3_normalize_albumav_key($from_key) : '';
   if ($new_to_key !== $to_key) {
     $params['Key'] = $new_to_key;
+    unset($params['ACL']);
   }
   if ($new_from_key !== '' && $new_from_key !== $from_key) {
     $bucket = (string) \Drupal::config('s3fs.settings')->get('bucket');
@@ -58,20 +65,15 @@ function media_album_s3_s3fs_copy_params_alter(array &$params, array $key_paths)
         ? S3Client::encodeKey($copy_source)
         : str_replace('%2F', '/', rawurlencode($copy_source));
     }
-  }
-  if (
-    _media_album_s3_is_albumav_s3_key($new_to_key)
-    || ($new_from_key !== '' && _media_album_s3_is_albumav_s3_key($new_from_key))
-  ) {
     unset($params['ACL']);
   }
 }
 
 /**
- * Adds the albumav/ prefix to keys built by S3fsFileService.
+ * Adds the albumav prefix to keys built by S3fsFileService.
  *
- * Keys already under albumav/, s3fs-public/ or s3fs-private/ are untouched.
- * Keys outside root_folder (another bucket) are also untouched.
+ * Keys already under albumav/ (legacy layout), s3fs-public/ or s3fs-private/
+ * are untouched. Keys outside root_folder (another bucket) are also untouched.
  */
 function _media_album_s3_normalize_albumav_key(string $key): string {
   $key = ltrim(str_replace('\\', '/', $key), '/');
@@ -99,18 +101,55 @@ function _media_album_s3_normalize_albumav_key(string $key): string {
     }
   }
 
-  return $root_prefix . 'albumav/' . $relative;
+  return $root_prefix . _media_album_s3_prefix_albumav_key($relative);
 }
 
 /**
- * Checks whether an S3 object key belongs to the albumav prefix.
+ * Prepends the key_prefix (settings media_album_s3.key_prefix) if missing.
+ *
+ * Single source of truth shared by the upload/copy hooks AND
+ * AlbumsStream::convertUriToKeyedPath() (waiter + metadata reads), so every
+ * code path computes the SAME S3 key for a given albumav:// URI.
+ *
+ * No extra segment is inserted: the final key is exactly key_prefix followed
+ * by the taxonomy tree (ex. public/dev10_pc/AlbumsAV/Puyolles/x.jpg).
+ *
+ * Examples (key_prefix = public/dev10_pc):
+ * - AlbumsAV/x.jpg -> public/dev10_pc/AlbumsAV/x.jpg
+ * - public/dev10_pc/AlbumsAV/x.jpg -> unchanged
+ * - albumav/AlbumsAV/x.jpg (legacy layout) -> unchanged
+ *
+ * @param string $target
+ *   Key target, with or without the key_prefix.
+ *
+ * @return string
+ *   Target with the key_prefix prepended when missing (idempotent).
  */
-function _media_album_s3_is_albumav_s3_key(string $key): bool {
-  $key = ltrim(str_replace('\\', '/', $key), '/');
-  $root = trim((string) \Drupal::config('s3fs.settings')->get('root_folder'), '/\\');
-  $prefix = $root !== '' ? $root . '/albumav/' : 'albumav/';
+function _media_album_s3_prefix_albumav_key(string $target): string {
+  $target = ltrim(str_replace('\\', '/', $target), '/');
+  if ($target === '') {
+    return $target;
+  }
+  $prefix = trim((string) \Drupal\Core\Site\Settings::get('media_album_s3.key_prefix', ''), '/');
+  if ($prefix === '' || $target === $prefix || str_starts_with($target, $prefix . '/')) {
+    return $target;
+  }
+  return $prefix . '/' . $target;
+}
 
-  return str_starts_with($key, $prefix);
+/**
+ * Implements hook_s3fs_command_params_alter().
+ *
+ * NOTE: this hook is only invoked by S3fsService::validate() (connection
+ * test), NOT by the ObjectExists waiter used in writeUriToCache(). The
+ * waiter path is fixed in AlbumsStream::convertUriToKeyedPath() instead.
+ * Kept for consistency on the paths that do invoke it.
+ */
+function media_album_s3_s3fs_command_params_alter(array &$params) {
+  if (!isset($params['Key']) || $params['Key'] === '') {
+    return;
+  }
+  $params['Key'] = _media_album_s3_normalize_albumav_key($params['Key']);
 }
 
 /**
@@ -194,7 +233,14 @@ function _media_album_s3_local_thumbnail_source_uri($uri): ?string {
 }
 
 /**
- * Deletes local derivatives when image styles are flushed.
+ * Deletes relocated derivatives when image styles are flushed.
+ *
+ * Derivatives whose source is albumav:// do not live at the core
+ * albumav://styles/... path: ThumbnailStorage relocates them to
+ * private://albumav_thumbnails/... (local mode) or
+ * albumav://thumbnails/... (S3 mode). Core only flushes albumav://styles/...
+ * (and private://styles/...), so both relocated locations must be cleaned
+ * here. Checking both also removes leftovers after a storage mode change.
  */
 function media_album_s3_image_style_flush(ImageStyleInterface $style, $path = NULL) {
   $file_system = \Drupal::service('file_system');
@@ -206,10 +252,16 @@ function media_album_s3_image_style_flush(ImageStyleInterface $style, $path = NU
       return;
     }
 
-    $local_uri = 'private://' . ThumbnailStorage::LOCAL_THUMBNAIL_DIRECTORY . '/' . $target;
-    if (file_exists($local_uri)) {
+    $derivative_uris = [
+      'private://' . ThumbnailStorage::LOCAL_THUMBNAIL_DIRECTORY . '/' . $target,
+      'albumav://' . ThumbnailStorage::S3_THUMBNAIL_DIRECTORY . '/' . $target,
+    ];
+    foreach ($derivative_uris as $derivative_uri) {
+      if (!file_exists($derivative_uri)) {
+        continue;
+      }
       try {
-        $file_system->delete($local_uri);
+        $file_system->delete($derivative_uri);
       }
       catch (\Exception $e) {
         // Ignore failed deletes, like core image_style_flush().
@@ -218,8 +270,15 @@ function media_album_s3_image_style_flush(ImageStyleInterface $style, $path = NU
     return;
   }
 
-  $directory = 'private://' . ThumbnailStorage::LOCAL_THUMBNAIL_DIRECTORY . '/styles/' . $style->id();
-  if (file_exists($directory)) {
+  $thumbnail_storage = \Drupal::service('media_album_s3.thumbnail_storage');
+  $directories = [
+    $thumbnail_storage->getLocalStyleDirectory($style),
+    $thumbnail_storage->getS3StyleDirectory($style),
+  ];
+  foreach ($directories as $directory) {
+    if (!file_exists($directory)) {
+      continue;
+    }
     try {
       $file_system->deleteRecursive($directory);
     }
@@ -235,5 +294,129 @@ function media_album_s3_image_style_flush(ImageStyleInterface $style, $path = NU
 function media_album_s3_media_thumbnails_media_thumbnail_info_alter(array &$definitions) {
   if (isset($definitions['media_album_s3_video_thumbnail'])) {
     unset($definitions['media_thumbnail_video']);
+  }
+}
+
+/**
+ * Implements hook_module_implements_alter().
+ *
+ * The unified saver (media_album_av_common.media_saver) invokes the contrib
+ * presave hooks itself on unsaved temp entities pointing at the local
+ * staging file (realpath always valid there), outside any save transaction:
+ * no self-HTTP on the protected /media/secure/{fid} proxy, no ffmpeg inside
+ * the media save transaction, no redundant S3 re-download. The hooks below
+ * therefore stay enabled and keep working on their normal path (UI uploads,
+ * media_drop, private:// saves).
+ *
+ * media_album_s3_file_presave() remains as a safety net for remote objects
+ * (albumav://, s3://, ...) saved through other paths: it works from a
+ * temporary local copy instead of getExternalUrl().
+ */
+
+/**
+ * Implements hook_file_presave().
+ *
+ * Safety net for remote objects (albumav://, s3://, ...) saved through paths
+ * other than the unified saver (UI uploads...), without ever fetching an
+ * HTTP(S) URL: remote objects are read from a temporary local copy, like
+ * exif module does.
+ */
+function media_album_s3_file_presave(EntityInterface $entity) {
+  if (!$entity instanceof FileInterface) {
+    return;
+  }
+  _media_album_s3_rotate_exif_orientation($entity);
+}
+
+/**
+ * Rotates an image according to its EXIF Orientation tag.
+ *
+ * Same behavior as exif_orientation's _exif_orientation_rotate(), except
+ * remote stream wrappers are handled via a temporary local copy instead of
+ * getExternalUrl() (which may be a protected Drupal route and must never be
+ * fetched over HTTP from inside a presave hook).
+ *
+ * @param \Drupal\file\FileInterface $file
+ *   File entity being saved.
+ */
+function _media_album_s3_rotate_exif_orientation(FileInterface $file) {
+  $mime_types = ['image/jpeg', 'image/png'];
+
+  if (!function_exists('exif_read_data') || !in_array($file->getMimeType(), $mime_types)) {
+    return;
+  }
+
+  $uri = $file->getFileUri();
+  $tmp_copy = NULL;
+
+  // Can't get stream wrapper if URI is without scheme.
+  if (!StreamWrapperManager::getScheme($uri)) {
+    $path = \Drupal::service('file_system')->realpath($uri);
+  }
+  else {
+    /** @var \Drupal\Core\StreamWrapper\StreamWrapperInterface $wrapper */
+    $wrapper = \Drupal::service('stream_wrapper_manager')->getViaUri($uri);
+    $path = $wrapper ? $wrapper->realpath() : FALSE;
+    if (empty($path) || !@is_file($path)) {
+      // Remote object: work on a temporary local copy, never on an HTTP URL.
+      $path = NULL;
+      try {
+        $tmp = \Drupal::service('file_system')->copy(
+          $uri,
+          'temporary://media_album_s3_exif_' . (int) $file->id() . '_' . basename($uri),
+          \Drupal\Core\File\FileSystemInterface::EXISTS_REPLACE
+        );
+        $real = $tmp ? \Drupal::service('file_system')->realpath($tmp) : FALSE;
+        if ($real && @is_file($real)) {
+          $path = $real;
+          $tmp_copy = $tmp;
+        }
+      }
+      catch (\Throwable $e) {
+        // Copy failed (e.g. object not readable yet): skip rotation.
+        $path = NULL;
+      }
+    }
+  }
+  if (!$path) {
+    return;
+  }
+
+  $file_exif = @exif_read_data($path);
+  if (!empty($tmp_copy)) {
+    // Clean up the temporary local copy used for EXIF reading.
+    @\Drupal::service('file_system')->unlink($tmp_copy);
+  }
+
+  // Ensure that the Orientation key|value exists, otherwise leave.
+  if (!is_array($file_exif) || !isset($file_exif['Orientation'])) {
+    return;
+  }
+
+  // Orientation numbers and corresponding degrees.
+  // @note: Odd numbers are flipped images, would need different process.
+  switch ($file_exif['Orientation']) {
+    case 3:
+      $degrees = 180;
+      break;
+
+    case 6:
+      $degrees = 90;
+      break;
+
+    case 8:
+      $degrees = 270;
+      break;
+
+    default:
+      $degrees = 0;
+  }
+
+  if ($degrees > 0) {
+    $image = \Drupal::service('image.factory')->get($file->getFileUri());
+    if ($image->rotate($degrees) && $image->save()) {
+      // The file entity recorded its size before the rotation rewrote it.
+      $file->setSize($image->getFileSize());
+    }
   }
 }

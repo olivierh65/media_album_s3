@@ -46,45 +46,80 @@ class ThumbnailStorage {
   }
 
   /**
-   * Returns the configured storage mode.
+   * Returns the configured storage mode, optionally for a given album.
+   *
+   * When an album id is provided, the per-album thumbnail storage field
+   * wins over the global setting. When no album is provided, the global
+   * default from media_album_av.settings is used.
    */
-  public function getMode(): string {
-    $mode = $this->configFactory
-      ->get('media_album_s3.settings')
-      ->get('thumbnail_storage');
+  public function getMode(?int $album_id = NULL): string {
+    if (\Drupal::hasService('media_album_av_common.album_storage_resolver')) {
+      $mode = \Drupal::service('media_album_av_common.album_storage_resolver')
+        ->resolve($album_id)['thumbnail_storage'];
+      if (in_array($mode, [self::MODE_LOCAL, self::MODE_S3], TRUE)) {
+        return $mode;
+      }
+    }
 
-    return in_array($mode, [self::MODE_LOCAL, self::MODE_S3], TRUE)
-      ? $mode
-      : self::MODE_LOCAL;
+    // Fallback to local if resolver is not available.
+    return self::MODE_LOCAL;
   }
 
   /**
    * Checks whether thumbnails are stored locally.
    */
-  public function isLocal(): bool {
-    return $this->getMode() === self::MODE_LOCAL;
+  public function isLocal(?int $album_id = NULL): bool {
+    return $this->getMode($album_id) === self::MODE_LOCAL;
   }
 
   /**
    * Checks whether thumbnails are stored on S3.
    */
-  public function isS3(): bool {
-    return $this->getMode() === self::MODE_S3;
+  public function isS3(?int $album_id = NULL): bool {
+    return $this->getMode($album_id) === self::MODE_S3;
+  }
+
+  /**
+   * Resolves the album id for a source URI when it was not supplied.
+   *
+   * Derivative generators usually only know the source file URI. The shared
+   * album lookup service maps file -> media -> album so the per-album
+   * derivative storage setting is honoured without changing every caller.
+   */
+  protected function resolveAlbumId(?int $album_id, ?string $source_uri = NULL): ?int {
+    if ($album_id !== NULL) {
+      return $album_id;
+    }
+
+    if ($source_uri === NULL || $source_uri === '') {
+      return NULL;
+    }
+
+    if (!\Drupal::hasService('media_album_av_common.album_lookup')) {
+      return NULL;
+    }
+
+    try {
+      return \Drupal::service('media_album_av_common.album_lookup')
+        ->findAlbumIdForUri($source_uri);
+    }
+    catch (\Throwable $e) {
+      return NULL;
+    }
   }
 
   /**
    * Builds the storage URI for an image style derivative.
    *
    * Core always builds an albumav:// derivative URI because AlbumsStream is
-   * writable. In local mode we relocate only derivatives whose source is
-   * albumav://; private:// sources keep the core private derivative path.
+   * writable. We relocate only derivatives whose source is albumav://;
+   * private:// sources keep the core private derivative path. The configured
+   * thumbnail storage decides between:
+   * - local: private://albumav_thumbnails/styles/{style}/albumav/{path}
+   * - S3: albumav://thumbnails/styles/{style}/albumav/{path}
    */
-  public function getDerivativeUri(ImageStyleInterface $style, string $source_uri): string {
+  public function getDerivativeUri(ImageStyleInterface $style, string $source_uri, ?int $album_id = NULL): string {
     $core_uri = $style->buildUri($source_uri);
-
-    if (!$this->isLocal()) {
-      return $core_uri;
-    }
 
     if (StreamWrapperManager::getScheme($source_uri) !== 'albumav') {
       return $core_uri;
@@ -95,7 +130,13 @@ class ThumbnailStorage {
       return $core_uri;
     }
 
-    return 'private://' . self::LOCAL_THUMBNAIL_DIRECTORY . '/' . $target;
+    $album_id = $this->resolveAlbumId($album_id, $source_uri);
+
+    if ($this->isLocal($album_id)) {
+      return 'private://' . self::LOCAL_THUMBNAIL_DIRECTORY . '/' . $target;
+    }
+
+    return 'albumav://' . self::S3_THUMBNAIL_DIRECTORY . '/' . $target;
   }
 
   /**
@@ -103,20 +144,45 @@ class ThumbnailStorage {
    *
    * The source directory tree is preserved, like image derivatives:
    * albumav://2026-11/VIDEO.mp4 gives
-   * private://albumav_thumbnails/video/albumav/2026-11/VIDEO-<hash>.png
-   * in local mode, or albumav://thumbnails/video/albumav/2026-11/... in S3.
+   * private://albumav_thumbnails/video/2026-11/VIDEO-<hash>.png
+   * in local mode, or albumav://thumbnails/video/2026-11/... in S3.
    */
-  public function getVideoThumbnailUri(string $source_uri): string {
+  public function getVideoThumbnailUri(string $source_uri, ?int $album_id = NULL): string {
+    return $this->getThumbnailFileUri($source_uri, $this->buildVideoThumbnailFilename($source_uri), 'video', $album_id);
+  }
+
+  /**
+   * Builds the storage URI for a standalone media thumbnail file.
+   *
+   * Used for thumbnails imported from an export package (or any thumbnail
+   * copied as a file entity) so they follow the configured storage instead
+   * of being written next to the source file:
+   * - local: private://albumav_thumbnails/{kind}/{source dir}/{filename}
+   * - S3: albumav://thumbnails/{kind}/{source dir}/{filename}
+   *
+   * @param string $source_uri
+   *   URI of the source media file.
+   * @param string $filename
+   *   Thumbnail file name.
+   * @param string $kind
+   *   Subdirectory ("image", "video", ...).
+   * @param int|null $album_id
+   *   Optional album id. When omitted, it is resolved from the source URI.
+   */
+  public function getThumbnailFileUri(string $source_uri, string $filename, string $kind = 'media', ?int $album_id = NULL): string {
+    $album_id = $this->resolveAlbumId($album_id, $source_uri);
+
     $target = (string) StreamWrapperManager::getTarget($source_uri);
     $directory = trim((string) pathinfo($target, PATHINFO_DIRNAME), '/');
     $directory = ($directory === '' || $directory === '.') ? '' : $directory . '/';
-    $filename = $this->buildVideoThumbnailFilename($source_uri);
+    $kind = trim($kind, '/');
+    $filename = basename($filename);
 
-    if ($this->isLocal()) {
-      return 'private://' . self::LOCAL_THUMBNAIL_DIRECTORY . '/video/' . $directory . $filename;
+    if ($this->isLocal($album_id)) {
+      return 'private://' . self::LOCAL_THUMBNAIL_DIRECTORY . '/' . $kind . '/' . $directory . $filename;
     }
 
-    return 'albumav://' . self::S3_THUMBNAIL_DIRECTORY . '/video/' . $directory . $filename;
+    return 'albumav://' . self::S3_THUMBNAIL_DIRECTORY . '/' . $kind . '/' . $directory . $filename;
   }
 
   /**
@@ -124,6 +190,13 @@ class ThumbnailStorage {
    */
   public function getLocalStyleDirectory(ImageStyleInterface $style): string {
     return 'private://' . self::LOCAL_THUMBNAIL_DIRECTORY . '/styles/' . $style->id();
+  }
+
+  /**
+   * Returns the S3 directory for a style.
+   */
+  public function getS3StyleDirectory(ImageStyleInterface $style): string {
+    return 'albumav://' . self::S3_THUMBNAIL_DIRECTORY . '/styles/' . $style->id();
   }
 
   /**

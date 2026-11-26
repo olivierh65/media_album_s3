@@ -2,8 +2,3 @@ bypass albumav secure access:
   title: 'Bypass AlbumAV secure file access'
   description: 'View any albumav:// file via /media/secure without media/album rights (admin).'
   restrict access: true
-
-administer media album s3:
-  title: 'Administer Media Album S3'
-  description: 'Configure where album thumbnails are stored.'
-  restrict access: true

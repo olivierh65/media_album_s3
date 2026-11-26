@@ -18,11 +18,3 @@ media_album_s3.style_proxy:
     fid: '\d+'
     _custom_access: '\Drupal\media_album_s3\Controller\ImageStyleProxyController::access'
   methods: [GET, HEAD]
-
-media_album_s3.settings:
-  path: '/admin/config/media/media-album-s3'
-  defaults:
-    _form: '\Drupal\media_album_s3\Form\MediaAlbumS3SettingsForm'
-    _title: 'Media Album S3'
-  requirements:
-    _permission: 'administer media album s3'

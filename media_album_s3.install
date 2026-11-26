@@ -6,11 +6,17 @@
  */
 
 /**
- * Create the default settings for existing installations.
+ * Migrate thumbnail_storage setting from media_album_s3.settings to media_album_av.settings.
  */
 function media_album_s3_update_10001() {
-  $config = \Drupal::configFactory()->getEditable('media_album_s3.settings');
-  if ($config->get('thumbnail_storage') === NULL) {
-    $config->set('thumbnail_storage', 'local')->save();
+  $old_config = \Drupal::configFactory()->getEditable('media_album_s3.settings');
+  $thumbnail_storage = $old_config->get('thumbnail_storage');
+  
+  if ($thumbnail_storage !== NULL) {
+    $new_config = \Drupal::configFactory()->getEditable('media_album_av.settings');
+    $new_config->set('prefered_thumbnail_storage', $thumbnail_storage)->save();
   }
+  
+  // Delete the old config.
+  $old_config->delete();
 }

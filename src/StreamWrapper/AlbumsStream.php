@@ -2,10 +2,12 @@
 
 namespace Drupal\media_album_s3\StreamWrapper;
 
+use Drupal\Core\Site\Settings;
 use Drupal\Core\StreamWrapper\StreamWrapperInterface;
 use Drupal\Core\StreamWrapper\StreamWrapperManager;
 use Drupal\Core\Url;
 use Drupal\image\Controller\ImageStyleDownloadController;
+use Drupal\media_album_s3\Service\ThumbnailStorage;
 use Drupal\s3fs\StreamWrapper\S3fsStream;
 
 /**
@@ -18,9 +20,27 @@ use Drupal\s3fs\StreamWrapper\S3fsStream;
 class AlbumsStream extends S3fsStream {
 
   /**
-   * Préfixe S3 dédié à ce scheme (sans slashes).
+   * Nom du scheme (aussi utilisé dans les URIs de styles d'image).
+   *
+   * Ne pas confondre avec le préfixe de clé S3 : voir keyPrefix().
    */
-  const PREFIX = 'albumav';
+  const SCHEME = 'albumav';
+
+  /**
+   * Returns the S3 key prefix for this scheme.
+   *
+   * Configured in settings.php with $settings['media_album_s3.key_prefix'].
+   * On this instance it is 'public/dev10_pc', because PlaneteHoster only
+   * allows "public/" and "private/" at the bucket root:
+   *   albumav://AlbumsAV/x -> public/dev10_pc/AlbumsAV/x
+   * Empty by default (key then mirrors the taxonomy path under root_folder).
+   * Changing it requires moving the existing objects (see
+   * scripts/migrate_albumav_key_prefix.php).
+   */
+  protected static function keyPrefix(): string {
+    $prefix = (string) Settings::get('media_album_s3.key_prefix', '');
+    return trim($prefix, '/');
+  }
 
   /**
    * External URL cache for the current request.
@@ -90,15 +110,17 @@ class AlbumsStream extends S3fsStream {
 
       $parts = explode('/', $target);
 
-      // Image style derivatives look like:
-      // styles/{style}/albumav/{source target}.
-      if (($parts[0] ?? '') === 'styles' && ($parts[2] ?? '') === self::PREFIX) {
-        $style = $parts[1] ?? '';
+      // Thumbnails stored on S3 live under the "thumbnails" prefix. Image
+      // style derivatives look like:
+      // [thumbnails/]styles/{style}/albumav/{source target}.
+      $offset = ($parts[0] ?? '') === ThumbnailStorage::S3_THUMBNAIL_DIRECTORY ? 1 : 0;
+      if (($parts[$offset] ?? '') === 'styles' && ($parts[$offset + 2] ?? '') === self::SCHEME) {
+        $style = $parts[$offset + 1] ?? '';
         if ($style === '') {
           return '';
         }
 
-        $source_uri = self::PREFIX . '://' . implode('/', array_slice($parts, 3));
+        $source_uri = self::SCHEME . '://' . implode('/', array_slice($parts, $offset + 3));
         $file = $this->loadFileByUri($source_uri);
 
         // Image effects may add a converted extension, for example
@@ -152,21 +174,29 @@ class AlbumsStream extends S3fsStream {
   }
 
   /**
-   * Mappe albumav://target vers s3://bucket/[root_folder/]albumav/target.
+   * Mappe albumav://target vers s3://bucket/[root_folder/][key_prefix/]target.
    *
-   * Le parent convertit via root_folder + bucket. On injecte le préfixe
-   * AVANT d'appeler le parent en réécrivant en s3://albumav/target.
+   * Le parent convertit via root_folder + bucket. On réécrit en
+   * s3://<key_prefix>/target : la clé S3 est donc key_prefix (ex.
+   * public/dev10_pc) suivi de l'arborescence de la taxonomie "directory",
+   * sans segment technique supplémentaire (clé finale :
+   * public/dev10_pc/AlbumsAV/...).
+   *
+   * SOURCE UNIQUE DE VÉRITÉ pour la clé S3 : le chemin d'upload direct
+   * (S3fsFileSystemD103::putObject()) ne passe PAS par cette méthode, il
+   * construit la clé depuis public_folder/private_folder et le hook
+   * s3fs_upload_params_alter y ajoute le key_prefix manquant (clé finale :
+   * public/dev10_pc/AlbumsAV/...). Pour que le waiter ObjectExists
+   * (writeUriToCache) et les lectures de métadonnées vérifient la MÊME clé
+   * que l'upload, on délègue ici à la même fonction de préfixage.
    *
    * {@inheritdoc}
    */
   protected function convertUriToKeyedPath($uri, $prepend_bucket = TRUE) {
     $scheme = StreamWrapperManager::getScheme($uri);
-    if ($scheme === 'albumav') {
+    if ($scheme === self::SCHEME) {
       $target = trim((string) StreamWrapperManager::getTarget($uri), '/');
-      // Évite le double préfixe (rename, cache, appels répétés).
-      if ($target !== '' && $target !== static::PREFIX && strpos($target, static::PREFIX . '/') !== 0) {
-        $target = static::PREFIX . '/' . $target;
-      }
+      $target = _media_album_s3_prefix_albumav_key($target);
       $uri = 's3://' . $target;
     }
     return parent::convertUriToKeyedPath($uri, $prepend_bucket);
