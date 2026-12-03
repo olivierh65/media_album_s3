@@ -125,8 +125,23 @@ class AlbumMediaAccess {
       }
     }
 
+    // 1b) Règles par lien album->média (field_media_album_av_media) :
+    // si le média est rattaché à un album avec des restrictions
+    // (rôles ou in_album_gallery=0) et que l'utilisateur ne les satisfait
+    // pas pour CET album, on ne l'autorise pas via cet album. On continue
+    // à chercher : le fichier peut être visible via un autre album.
+    $link_blocked_mids = [];
+    foreach ($media_list as $media) {
+      if ($this->isBlockedByAlbumLink((int) $media->id(), $account)) {
+        $link_blocked_mids[(int) $media->id()] = TRUE;
+      }
+    }
+
     // 2) Droit sur le node contenant le média (album media_album_av ou autre).
     foreach ($media_list as $media) {
+      if (isset($link_blocked_mids[(int) $media->id()])) {
+        continue;
+      }
       foreach ($this->findReferencingNodes((int) $media->id()) as $node) {
         $access = $node->access('view', $account, TRUE);
         if ($access->isAllowed()) {
@@ -158,6 +173,56 @@ class AlbumMediaAccess {
    */
   public function canAccessFile(FileInterface $file, AccountInterface $account): bool {
     return $this->fileAccess($file, $account)->isAllowed();
+  }
+
+  /**
+   * Vérifie si TOUS les liens album->média bloquent cet utilisateur.
+   *
+   * Retourne TRUE si le média est rattaché à au moins un album via
+   * field_media_album_av_media ET qu'aucun de ces liens n'autorise
+   * l'utilisateur (rôles non matchés ou in_album_gallery = 0).
+   * Si le média n'est dans aucun album, retourne FALSE (pas de blocage
+   * par lien : les autres règles s'appliquent).
+   */
+  protected function isBlockedByAlbumLink(int $mid, AccountInterface $account): bool {
+    try {
+      $nids = $this->entityTypeManager->getStorage('node')->getQuery()
+        ->accessCheck(FALSE)
+        ->condition('type', 'media_album_av')
+        ->condition('field_media_album_av_media.target_id', $mid)
+        ->execute();
+    }
+    catch (\Throwable $e) {
+      return FALSE;
+    }
+    if (empty($nids)) {
+      return FALSE;
+    }
+    $nodes = $this->entityTypeManager->getStorage('node')->loadMultiple($nids);
+    foreach ($nodes as $node) {
+      if (!$node->hasField('field_media_album_av_media')) {
+        continue;
+      }
+      foreach ($node->get('field_media_album_av_media') as $item) {
+        if ((int) ($item->target_id ?? 0) !== $mid) {
+          continue;
+        }
+        // Flag galerie du lien : 0 = caché dans cet album.
+        if (method_exists($item, 'isInAlbumGallery') && !$item->isInAlbumGallery()) {
+          continue;
+        }
+        // Rôles du lien : vide = public dans cet album.
+        if (method_exists($item, 'access')) {
+          if ($item->access($account)) {
+            return FALSE;
+          }
+          continue;
+        }
+        // Item legacy sans méthode d'accès : pas de restriction.
+        return FALSE;
+      }
+    }
+    return TRUE;
   }
 
   /**
@@ -314,6 +379,12 @@ class AlbumMediaAccess {
     $cache = [];
     try {
       $map = $this->fieldManager->getFieldMapByFieldType('entity_reference');
+      foreach ($map['node'] ?? [] as $field_name => $info) {
+        $cache[] = $field_name;
+      }
+      // Notre type custom étend entity_reference mais a son propre
+      // field type id : il n'apparaît pas dans la map 'entity_reference'.
+      $map = $this->fieldManager->getFieldMapByFieldType('media_album_media_reference');
       foreach ($map['node'] ?? [] as $field_name => $info) {
         $cache[] = $field_name;
       }
