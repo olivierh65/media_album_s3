@@ -63,9 +63,20 @@ class FileProxyController extends ControllerBase {
     if (!$file) {
       // Fichier inconnu : 404 côté serve(), ici neutre pour laisser passer
       // vers le 404 (évite de cacher un 403 sur un fid inexistant).
+      $this->getLogger('media_album_s3')->notice('file_proxy access: fid @fid introuvable (uid @uid).', [
+        '@fid' => $fid,
+        '@uid' => $account->id(),
+      ]);
       return AccessResult::forbidden('Fichier inconnu.')->addCacheTags(['file_list']);
     }
-    return $this->albumAccess->fileAccess($file, $account);
+    $result = $this->albumAccess->fileAccess($file, $account);
+    $this->getLogger('media_album_s3')->notice('file_proxy access: fid @fid uri @uri uid @uid allowed @allowed.', [
+      '@fid' => $fid,
+      '@uri' => $file->getFileUri(),
+      '@uid' => $account->id(),
+      '@allowed' => $result->isAllowed() ? 'yes' : ($result->isForbidden() ? 'no' : 'neutral'),
+    ]);
+    return $result;
   }
 
   /**
@@ -83,23 +94,47 @@ class FileProxyController extends ControllerBase {
    *   Requête (pour l'en-tête Range, traité par BinaryFileResponse).
    */
   public function serve($fid, Request $request) {
+    $logger = $this->getLogger('media_album_s3');
+    $logger->notice('file_proxy serve: fid @fid method @method range @range uid @uid.', [
+      '@fid' => $fid,
+      '@method' => $request->getMethod(),
+      '@range' => $request->headers->get('Range') ?? '-',
+      '@uid' => $this->currentUser()->id(),
+    ]);
+
     $file = $this->entityTypeManager->getStorage('file')->load($fid);
     if (!$file) {
+      $logger->warning('file_proxy serve: fid @fid introuvable -> 404.', ['@fid' => $fid]);
       throw new NotFoundHttpException();
     }
 
     // Défense en profondeur (la route a déjà fait le _custom_access).
     if (!$this->albumAccess->canAccessFile($file, $this->currentUser())) {
+      $logger->warning('file_proxy serve: acces refuse fid @fid uid @uid -> 403.', [
+        '@fid' => $fid,
+        '@uid' => $this->currentUser()->id(),
+      ]);
       throw new AccessDeniedHttpException();
     }
 
     $uri = $file->getFileUri();
     if (StreamWrapperManager::getScheme($uri) !== AlbumMediaAccess::SCHEME) {
+      $logger->warning('file_proxy serve: scheme inattendu @uri (fid @fid) -> 403.', [
+        '@uri' => $uri,
+        '@fid' => $fid,
+      ]);
       throw new AccessDeniedHttpException('Scheme non sécurisé.');
     }
 
     $mime = $file->getMimeType() ?: 'application/octet-stream';
     $filename = $file->getFilename() ?: basename($uri);
+    $size = (int) $file->getSize();
+    $logger->notice('file_proxy serve: fid @fid uri @uri mime @mime size @size.', [
+      '@fid' => $fid,
+      '@uri' => $uri,
+      '@mime' => $mime,
+      '@size' => $size,
+    ]);
 
     // Comme FileDownloadController : BinaryFileResponse gère Range/206,
     // Content-Length et le streaming. $public = FALSE pour préserver nos
