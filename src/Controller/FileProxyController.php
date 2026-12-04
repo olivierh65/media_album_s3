@@ -129,11 +129,42 @@ class FileProxyController extends ControllerBase {
     $mime = $file->getMimeType() ?: 'application/octet-stream';
     $filename = $file->getFilename() ?: basename($uri);
     $size = (int) $file->getSize();
-    $logger->notice('file_proxy serve: fid @fid uri @uri mime @mime size @size.', [
+
+    // Diagnostic stream : BinaryFileResponse a besoin d'un stream
+    // seekable pour le 206. Sur un wrapper S3 distant, is_file/filesize
+    // et fseek peuvent mentir ou échouer silencieusement.
+    $is_file = is_file($uri);
+    $real_size = FALSE;
+    $seekable = 'unknown';
+    try {
+      $stat_size = @filesize($uri);
+      $real_size = $stat_size === FALSE ? 'false' : (int) $stat_size;
+    }
+    catch (\Throwable $e) {
+      $real_size = 'exception:' . $e->getMessage();
+    }
+    try {
+      $handle = @fopen($uri, 'rb');
+      if ($handle) {
+        $meta = stream_get_meta_data($handle);
+        $seekable = !empty($meta['seekable']) ? 'yes' : 'no';
+        fclose($handle);
+      }
+      else {
+        $seekable = 'fopen-failed';
+      }
+    }
+    catch (\Throwable $e) {
+      $seekable = 'exception:' . $e->getMessage();
+    }
+    $logger->notice('file_proxy serve: fid @fid uri @uri mime @mime size @size is_file @isfile real_size @real seekable @seek.', [
       '@fid' => $fid,
       '@uri' => $uri,
       '@mime' => $mime,
       '@size' => $size,
+      '@isfile' => $is_file ? 'yes' : 'no',
+      '@real' => is_scalar($real_size) ? (string) $real_size : gettype($real_size),
+      '@seek' => $seekable,
     ]);
 
     // Comme FileDownloadController : BinaryFileResponse gère Range/206,
