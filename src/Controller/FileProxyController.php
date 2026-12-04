@@ -167,6 +167,34 @@ class FileProxyController extends ControllerBase {
       '@seek' => $seekable,
     ]);
 
+    // Sonde : lit le stream comme le fera l'envoi, pour vérifier que les
+    // lectures à offset (Range) fonctionnent vraiment sur ce wrapper.
+    $probe = 'unread';
+    try {
+      $handle = @fopen($uri, 'rb');
+      if ($handle) {
+        $range_header = $request->headers->get('Range') ?? '';
+        $offset = 0;
+        if (preg_match('/bytes\s*=\s*(\d+)-/', $range_header, $m)) {
+          $offset = (int) $m[1];
+        }
+        $seek_ok = (@fseek($handle, $offset) === 0) ? 'yes' : 'no';
+        $chunk = @fread($handle, 32);
+        $probe = 'seek=' . $seek_ok . ' bytes=' . (is_string($chunk) ? strlen($chunk) : 'false');
+        fclose($handle);
+      }
+      else {
+        $probe = 'fopen-failed';
+      }
+    }
+    catch (\Throwable $e) {
+      $probe = 'exception:' . substr($e->getMessage(), 0, 120);
+    }
+    $logger->notice('file_proxy serve: fid @fid probe @probe.', [
+      '@fid' => $fid,
+      '@probe' => $probe,
+    ]);
+
     // Comme FileDownloadController : BinaryFileResponse gère Range/206,
     // Content-Length et le streaming. $public = FALSE pour préserver nos
     // en-têtes (fichiers sécurisés : pas de cache partagé).
@@ -181,6 +209,17 @@ class FileProxyController extends ControllerBase {
       $filename,
       preg_replace('/[^\x20-\x7E]/', '_', $filename)
     );
+
+    // Diagnostic temporaire : calcule la réponse comme le fera l'envoi
+    // (prepare() traite le Range) et journalise statut + en-têtes réels.
+    $response->prepare($request);
+    $logger->notice('file_proxy serve: fid @fid response status @status length @len range @cr type @ct.', [
+      '@fid' => $fid,
+      '@status' => $response->getStatusCode(),
+      '@len' => $response->headers->get('Content-Length') ?? '-',
+      '@cr' => $response->headers->get('Content-Range') ?? '-',
+      '@ct' => $response->headers->get('Content-Type') ?? '-',
+    ]);
 
     return $response;
   }
