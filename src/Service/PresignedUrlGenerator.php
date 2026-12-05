@@ -8,129 +8,19 @@ use Drupal\Core\StreamWrapper\StreamWrapperManager;
 use Drupal\media_album_s3\StreamWrapper\AlbumsStream;
 
 /**
- * Génère des URLs S3 présignées (GET) pour les objets albumav://.
+ * Lectures S3 directes (GetObject avec Range explicite) pour les objets
+ * albumav://.
  *
- * Après contrôle d'accès Drupal, le proxy redirige (302) vers l'URL
- * présignée : le navigateur stream DIRECTEMENT depuis S3 (Range natif,
- * débit S3, pas de re-stream PHP). TTL court (5 min par défaut).
- *
- * IMPORTANT (cache) : une URL présignée contient une signature qui change
- * à chaque génération (X-Amz-Date, X-Amz-Expires, X-Amz-Signature). Le
- * navigateur indexe son cache sur l'URL complète : deux ouvertures
- * successives = deux URLs différentes = re-téléchargement complet.
- * Pour corriger : réutiliser la même URL présignée tant qu'elle est valide
- * (cache statique par URI + TTL), au lieu d'en signer une neuve à chaque
- * requête. Les lectures successives SANS fermer utilisent le buffer mémoire
- * du player (pas de requête), d'où l'impression que "le cache marche" —
- * c'est le player, pas le cache HTTP.
+ * Le bucket S3 privé n'est accessible que depuis le serveur : le proxy
+ * Drupal récupère TOUJOURS les données côté serveur (jamais de redirect
+ * 302 vers une URL présignée exposée au navigateur) et les renvoie en
+ * respectant les en-têtes Range/206.
  */
 class PresignedUrlGenerator {
-
-  /**
-   * URLs présignées déjà générées pendant cette requête + leur expiration.
-   *
-   * @var array<string, array{url: string, expires: int}>
-   */
-  protected static array $urlCache = [];
 
   public function __construct(
     protected ConfigFactoryInterface $configFactory,
   ) {}
-
-  /**
-   * Vérifie (une fois par requête) que le host S3 est joignable.
-   *
-   * Si le stockage S3 est sur un réseau interne (host:port non exposé aux
-   * postes clients), les URLs présignées sont inutilisables : le navigateur
-   * reçoit "connexion refusée". Dans ce cas le proxy retombe sur le
-   * re-stream PHP (plus lent mais fonctionnel partout).
-   */
-  public function isReachable(): bool {
-    static $reachable = NULL;
-    if ($reachable !== NULL) {
-      return $reachable;
-    }
-    $reachable = FALSE;
-    try {
-      $config = $this->configFactory->get('s3fs.settings')->get() ?: [];
-      /** @var \Drupal\s3fs\S3fsService $s3fs */
-      $s3fs = \Drupal::service('s3fs');
-      $client = $s3fs->getAmazonS3Client($config);
-      $endpoint = (string) $client->getEndpoint();
-      if ($endpoint === '') {
-        return $reachable;
-      }
-      $parts = parse_url($endpoint);
-      $host = $parts['host'] ?? '';
-      $port = $parts['port'] ?? (($parts['scheme'] ?? 'http') === 'https' ? 443 : 80);
-      if ($host === '') {
-        return $reachable;
-      }
-      $fp = @fsockopen($host, (int) $port, $errno, $errstr, 3);
-      if ($fp) {
-        fclose($fp);
-        $reachable = TRUE;
-      }
-    }
-    catch (\Throwable) {
-    }
-    return $reachable;
-  }
-
-  /**
-   * Construit une URL présignée pour un URI albumav://.
-   *
-   * @param string $uri
-   *   URI albumav:// de l'objet.
-   * @param int $ttl
-   *   Durée de validité en secondes (défaut 300).
-   * @param string|null $filename
-   *   Nom de fichier pour Content-Disposition (inline).
-   *
-   * @return string|null
-   *   URL présignée, ou NULL si indisponible.
-   */
-  public function presign(string $uri, int $ttl = 300, ?string $filename = NULL): ?string {
-    if (StreamWrapperManager::getScheme($uri) !== AlbumsStream::SCHEME) {
-      return NULL;
-    }
-    $ttl = max(60, $ttl);
-    // Réutilise l'URL déjà signée si elle reste valide (marge 30 s) :
-    // même URL = le navigateur peut servir son cache HTTP au lieu de
-    // re-télécharger à chaque réouverture de l'album.
-    $cache_key = $uri . '|' . ($filename ?? '');
-    $now = time();
-    if (isset(self::$urlCache[$cache_key]) && self::$urlCache[$cache_key]['expires'] > $now + 30) {
-      return self::$urlCache[$cache_key]['url'];
-    }
-    try {
-      $config = $this->configFactory->get('s3fs.settings')->get() ?: [];
-      /** @var \Drupal\s3fs\S3fsService $s3fs */
-      $s3fs = \Drupal::service('s3fs');
-      $client = $s3fs->getAmazonS3Client($config);
-      $bucket = $config['bucket'] ?? '';
-      if (!$bucket) {
-        return NULL;
-      }
-      $key = $this->uriToKey($uri, $config);
-      if ($key === NULL) {
-        return NULL;
-      }
-      $args = ['Bucket' => $bucket, 'Key' => $key];
-      if ($filename !== NULL && $filename !== '') {
-        $safe = preg_replace('/[^\x20-\x7E]/', '_', $filename);
-        $args['ResponseContentDisposition'] = 'inline; filename="' . $safe . '"';
-      }
-      $command = $client->getCommand('GetObject', $args);
-      $request = $client->createPresignedRequest($command, '+' . max(60, $ttl) . ' seconds');
-      $url = (string) $request->getUri();
-      self::$urlCache[$cache_key] = ['url' => $url, 'expires' => $now + $ttl];
-      return $url;
-    }
-    catch (\Throwable) {
-      return NULL;
-    }
-  }
 
   /**
    * Lit un intervalle d'octets d'un objet albumav:// (Range S3 direct).
@@ -230,8 +120,15 @@ class PresignedUrlGenerator {
    * servis par le proxy : le TTFB est fortement réduit car PHP ne bloque pas
    * sur la lecture intégrale du body S3.
    *
+   * ATTENTION : une fonction contenant "yield" retourne TOUJOURS un objet
+   * Generator (truthy), même si un "return FALSE" est exécuté avant le
+   * premier yield. La validation est donc faite de façon EAGER (avant de
+   * créer le générateur) pour que FALSE soit réellement retourné en cas
+   * d'échec, et le getObject est exécuté immédiatement avec '@http.stream'.
+   *
    * @return \Generator<string>|false
-   *   Un générateur de chunks, ou FALSE en cas d'échec avant le premier yield.
+   *   Un générateur de chunks, ou FALSE en cas d'échec (validation, config,
+   *   clé ou getObject).
    */
   public function readRangeStream(string $uri, int $start, int $end) {
     $log = \Drupal::hasService('media_album_av_common.album_logger')
@@ -275,22 +172,40 @@ class PresignedUrlGenerator {
       if ($key === NULL) {
         return FALSE;
       }
+      // Exécution EAGER du getObject (avant de créer le générateur) avec
+      // streaming HTTP activé : le body n'est PAS bufférisé en mémoire par
+      // le SDK, il est lu par chunks de 64 Ko lors de l'itération.
       $result = $client->getObject([
         'Bucket' => $bucket,
         'Key' => $key,
         'Range' => 'bytes=' . $start . '-' . $end,
+        '@http' => ['stream' => TRUE],
       ]);
       $body = $result->get('Body');
       $chunk_size = 64 * 1024;
-      while (!$body->eof()) {
-        yield $body->read($chunk_size);
-      }
-      $debug('READRANGESTREAM done @uri bytes=@s-@e key=@k', [
-        '@uri' => $uri,
-        '@s' => $start,
-        '@e' => $end,
-        '@k' => $key,
-      ]);
+      // Retourne un générateur qui lit le body déjà ouvert. Les erreurs
+      // de lecture pendant l'itération sont loggées et interrompent le flux
+      // (le contrôleur entoure le foreach d'un try/catch).
+      return (function () use ($body, $chunk_size, $debug, $warn, $uri, $start, $end, $key) {
+        try {
+          while (!$body->eof()) {
+            $chunk = $body->read($chunk_size);
+            if ($chunk === '') {
+              break;
+            }
+            yield $chunk;
+          }
+          $debug('READRANGESTREAM done @uri bytes=@s-@e key=@k', [
+            '@uri' => $uri,
+            '@s' => $start,
+            '@e' => $end,
+            '@k' => $key,
+          ]);
+        }
+        catch (\Throwable $e) {
+          $warn('READRANGESTREAM failed pendant lecture @uri : @m', ['@uri' => $uri, '@m' => $e->getMessage()]);
+        }
+      })();
     }
     catch (\Throwable $e) {
       $warn('READRANGESTREAM failed @uri : @m', ['@uri' => $uri, '@m' => $e->getMessage()]);

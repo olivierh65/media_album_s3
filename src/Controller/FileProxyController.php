@@ -80,29 +80,25 @@ class FileProxyController extends ControllerBase {
   /**
    * Sert le fichier S3 comme le ferait private:// en natif.
    *
-   * ARCHITECTURE (analyse fine) :
-   * - Le wrapper s3fs (Aws\S3\StreamWrapper) ouvre TOUJOURS un range de
-   *   128 Mo côté S3 (ChunkedReader.openRange), quel que soit le fread()
-   *   demandé. fclose() ne coupe pas la requête HTTP sous-jacente.
-   * - Le stockage ht2-storage (rclone) répond au Range demandé, mais le
-   *   wrapper PHP consomme le flux par chunks de 1 Mo jusqu'à $length.
-   * - Pour un fichier de 107 Mo < 128 Mo : UN SEUL GET S3 suffit, le wrapper
-   *   lit tout même si on ne veut que 8 Mo. D'où "fichier entier lu".
-   * - Le "connection reset by peer" vient du fclose() brutal pendant que S3
-   *   envoie encore → S3 coupe, le wrapper rouvre → boucle.
+   * Le bucket S3 privé n'est accessible que depuis le serveur : le proxy
+   * récupère TOUJOURS les données côté serveur (jamais de redirect 302
+   * vers une URL présignée) et les renvoie en respectant Range/206.
    *
-   * SOLUTION côté proxy (profite à TOUS les appels) :
-   * 1. sample() : requête S3 DIRECTE avec Range explicite (pas de wrapper),
-   *    UNE seule requête, exactement N octets. Utilisé par rescan/ffprobe.
-   * 2. serve() : pour les petits Ranges (< 64 Mo), requête S3 directe aussi
-   *    (pas de wrapper, pas de 128 Mo). Pour les gros Ranges (streaming
-   *    vidéo), StreamedResponse via wrapper (le 128 Mo est alors pertinent).
-   * 3. HEAD : pas de corps, juste les métadonnées (taille, type).
+   * ARCHITECTURE :
+   * - Petits Ranges (< 8 Mo) : GetObject S3 direct avec Range explicite,
+   *   streamé par chunks de 64 Ko (readRangeStream) via StreamedResponse.
+   *   Le premier octet part sans attendre la fin du téléchargement S3.
+   * - Gros Ranges (streaming vidéo) : StreamedResponse via le wrapper
+   *   albumav:// (fopen + fseek + fread par morceaux, limite stricte).
+   * - sample() : requête S3 DIRECTE avec Range explicite (pas de wrapper),
+   *   UNE seule requête, exactement N octets. Utilisé par rescan/ffprobe.
+   * - Cache navigateur : ETag + Last-Modified + Cache-Control privé long,
+   *   304 sur If-None-Match, If-Range respecté (200 complet si modifié).
    *
    * @param int $fid
    *   ID du fichier.
    * @param \Symfony\Component\HttpFoundation\Request $request
-   *   Requête (pour l'en-tête Range, traité par BinaryFileResponse).
+   *   Requête (Range, If-None-Match, If-Range).
    */
   public function serve($fid, Request $request) {
     $file = $this->entityTypeManager->getStorage('file')->load($fid);
@@ -150,8 +146,8 @@ class FileProxyController extends ControllerBase {
       '@t0' => number_format($t_proxy, 6),
     ]);
 
-    // Le proxy sert TOUJOURS les données côté serveur (requête S3 directe
-    // via readRange() pour les petits Ranges, ou StreamedResponse via le
+    // Le proxy sert TOUJOURS les données côté serveur (GetObject S3 direct
+    // streamé par chunks pour les petits Ranges, ou StreamedResponse via le
     // wrapper albumav:// pour les gros Ranges / streaming vidéo). Plus de
     // redirection 302 vers une URL S3 présignée : le bucket privé n'est pas
     // accessible depuis les postes clients, seul le serveur peut joindre S3.
@@ -196,10 +192,13 @@ class FileProxyController extends ControllerBase {
     $if_range = trim($request->headers->get('If-Range', ''));
     $if_range_match = FALSE;
     if ($if_range !== '') {
-      if ($if_range[0] === '"') {
-        // Comparaison ETag (avec ou sans guillemets autour).
-        $if_range_etag = trim($if_range, '"');
-        $if_range_match = ($if_range_etag === $etag);
+      if ($if_range[0] === '"' || str_starts_with($if_range, 'W/"')) {
+        // Comparaison ETag forte uniquement (RFC 7233 §3.2 : If-Range avec
+        // ETag faible ne doit JAMAIS matcher, sinon 200 complet).
+        // On retire le préfixe faible W/ puis les guillemets.
+        $if_range_etag = preg_replace('/^W\//', '', $if_range);
+        $if_range_etag = trim((string) $if_range_etag, '"');
+        $if_range_match = ($if_range_etag === $etag && !str_starts_with($if_range, 'W/'));
       }
       else {
         // Comparaison date Last-Modified (RFC 7231).
@@ -301,12 +300,20 @@ class FileProxyController extends ControllerBase {
         '@dt' => number_format((microtime(TRUE) - $t_s3) * 1000, 2),
       ]);
       if ($stream !== FALSE) {
-        $response = new StreamedResponse(function () use ($stream, $fid, $proxy_debug, $t_s3, $t_proxy, $is_partial, $headers) {
+        $response = new StreamedResponse(function () use ($stream, $fid, $proxy_debug, $t_proxy, $is_partial, $headers, $length) {
           $total = 0;
-          foreach ($stream as $chunk) {
-            echo $chunk;
-            flush();
-            $total += strlen($chunk);
+          try {
+            foreach ($stream as $chunk) {
+              echo $chunk;
+              flush();
+              $total += strlen($chunk);
+            }
+          }
+          catch (\Throwable $e) {
+            $proxy_debug('PROXY direct STREAM ERROR fid=@fid : @m', [
+              '@fid' => $fid,
+              '@m' => $e->getMessage(),
+            ]);
           }
           $proxy_debug('PROXY direct OK fid=@fid streamed=@n bytes (attendus @l)', [
             '@fid' => $fid,
@@ -408,6 +415,17 @@ class FileProxyController extends ControllerBase {
     }
     $max_bytes = max(1, min((int) $max_bytes, 64 * 1024 * 1024));
     $mime = $file->getMimeType() ?: 'application/octet-stream';
+    $album_log = \Drupal::hasService('media_album_av_common.album_logger')
+      ? \Drupal::service('media_album_av_common.album_logger')
+      : NULL;
+    $proxy_debug = function (string $msg, array $ctx = []) use ($album_log): void {
+      if ($album_log) {
+        $album_log->debug('media_album_s3', $msg, $ctx);
+      }
+      else {
+        \Drupal::logger('media_album_s3')->debug($msg, $ctx);
+      }
+    };
     $proxy_debug('PROXY sample fid=@fid max=@m', ['@fid' => $fid, '@m' => $max_bytes]);
 
     // Lecture directe S3 avec Range explicite bytes=0-(N-1) : une seule
