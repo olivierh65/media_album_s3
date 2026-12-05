@@ -8,6 +8,17 @@ media_album_s3.file_proxy:
     _custom_access: '\Drupal\media_album_s3\Controller\FileProxyController::access'
   methods: [GET, HEAD]
 
+media_album_s3.file_sample:
+  path: '/media/secure/{fid}/sample/{max_bytes}'
+  defaults:
+    _controller: '\Drupal\media_album_s3\Controller\FileProxyController::sample'
+    _title: 'Secure media sample'
+  requirements:
+    fid: '\d+'
+    max_bytes: '\d+'
+    _custom_access: '\Drupal\media_album_s3\Controller\FileProxyController::access'
+  methods: [GET, HEAD]
+
 media_album_s3.style_proxy:
   path: '/media/secure/style/{image_style}/{fid}'
   defaults:

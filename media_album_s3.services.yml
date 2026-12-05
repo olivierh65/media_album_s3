@@ -9,3 +9,6 @@ services:
   media_album_s3.thumbnail_storage:
     class: Drupal\media_album_s3\Service\ThumbnailStorage
     arguments: ['@config.factory']
+  media_album_s3.presigned_url_generator:
+    class: Drupal\media_album_s3\Service\PresignedUrlGenerator
+    arguments: ['@config.factory']
