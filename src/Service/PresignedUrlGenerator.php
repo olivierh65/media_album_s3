@@ -222,6 +222,83 @@ class PresignedUrlGenerator {
   }
 
   /**
+   * Lit un intervalle d'octets d'un objet albumav:// par chunks (stream).
+   *
+   * Le corps de la réponse S3 est lu par morceaux de 64 Ko et yielded au
+   * fur et à mesure, afin d'envoyer le premier octet au client sans attendre
+   * le téléchargement complet du range. Utile pour les petits Ranges (< 8 Mo)
+   * servis par le proxy : le TTFB est fortement réduit car PHP ne bloque pas
+   * sur la lecture intégrale du body S3.
+   *
+   * @return \Generator<string>|false
+   *   Un générateur de chunks, ou FALSE en cas d'échec avant le premier yield.
+   */
+  public function readRangeStream(string $uri, int $start, int $end) {
+    $log = \Drupal::hasService('media_album_av_common.album_logger')
+      ? \Drupal::service('media_album_av_common.album_logger')
+      : NULL;
+    $debug = static function (string $msg, array $ctx = []) use ($log): void {
+      if ($log) {
+        $log->debug('media_album_s3', $msg, $ctx);
+      }
+      else {
+        \Drupal::logger('media_album_s3')->debug($msg, $ctx);
+      }
+    };
+    $warn = static function (string $msg, array $ctx = []) use ($log): void {
+      if ($log) {
+        $log->warning('media_album_s3', $msg, $ctx);
+      }
+      else {
+        \Drupal::logger('media_album_s3')->warning($msg, $ctx);
+      }
+    };
+    if (StreamWrapperManager::getScheme($uri) !== AlbumsStream::SCHEME) {
+      $warn('READRANGESTREAM wrong scheme @uri', ['@uri' => $uri]);
+      return FALSE;
+    }
+    if ($start < 0 || $end < $start) {
+      $warn('READRANGESTREAM invalid @s-@e', ['@s' => $start, '@e' => $end]);
+      return FALSE;
+    }
+    $debug('READRANGESTREAM request @uri bytes=@s-@e', ['@uri' => $uri, '@s' => $start, '@e' => $end]);
+    try {
+      $config = $this->configFactory->get('s3fs.settings')->get() ?: [];
+      /** @var \Drupal\s3fs\S3fsService $s3fs */
+      $s3fs = \Drupal::service('s3fs');
+      $client = $s3fs->getAmazonS3Client($config);
+      $bucket = $config['bucket'] ?? '';
+      if (!$bucket) {
+        return FALSE;
+      }
+      $key = $this->uriToKey($uri, $config);
+      if ($key === NULL) {
+        return FALSE;
+      }
+      $result = $client->getObject([
+        'Bucket' => $bucket,
+        'Key' => $key,
+        'Range' => 'bytes=' . $start . '-' . $end,
+      ]);
+      $body = $result->get('Body');
+      $chunk_size = 64 * 1024;
+      while (!$body->eof()) {
+        yield $body->read($chunk_size);
+      }
+      $debug('READRANGESTREAM done @uri bytes=@s-@e key=@k', [
+        '@uri' => $uri,
+        '@s' => $start,
+        '@e' => $end,
+        '@k' => $key,
+      ]);
+    }
+    catch (\Throwable $e) {
+      $warn('READRANGESTREAM failed @uri : @m', ['@uri' => $uri, '@m' => $e->getMessage()]);
+      return FALSE;
+    }
+  }
+
+  /**
    * Convertit un URI albumav:// en clé S3 (même logique que le wrapper).
    */
   protected function uriToKey(string $uri, array $config): ?string {

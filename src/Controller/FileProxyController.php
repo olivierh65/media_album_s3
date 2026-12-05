@@ -172,15 +172,42 @@ class FileProxyController extends ControllerBase {
     $etag = md5($fid . '-' . $size . '-' . $file->getChangedTime());
     $last_modified = \DateTime::createFromImmutable($file->getChangedTime() ? (new \DateTimeImmutable())->setTimestamp($file->getChangedTime()) : new \DateTimeImmutable());
 
+    // Cache navigateur renforcé : les fichiers sont immuables (fid stable,
+    // contenu remplacé seulement par remux/ré-encodage qui change la taille
+    // et donc l'ETag). Cache privé long (1 an) avec re-validation via
+    // ETag/Last-Modified (304).
+    $cache_control = 'private, max-age=31536000, must-revalidate';
+
     // Requête conditionnelle : 304 si le navigateur a déjà la version.
     $if_none_match = trim($request->headers->get('If-None-Match', ''));
     if ($if_none_match !== '' && trim($if_none_match, '"') === $etag) {
       $not_modified = new Response('', 304, [
         'ETag' => '"' . $etag . '"',
-        'Cache-Control' => $is_video ? 'private, max-age=86400, must-revalidate' : 'private, max-age=0, must-revalidate',
+        'Cache-Control' => $cache_control,
       ]);
       $not_modified->setLastModified($last_modified);
       return $not_modified;
+    }
+
+    // If-Range : le navigateur ne veut le range que si le document n'a pas
+    // changé depuis sa mise en cache (comparaison par ETag ou par
+    // Last-Modified). Sinon on renvoie le document entier (200) et on
+    // ignore le Range.
+    $if_range = trim($request->headers->get('If-Range', ''));
+    $if_range_match = FALSE;
+    if ($if_range !== '') {
+      if ($if_range[0] === '"') {
+        // Comparaison ETag (avec ou sans guillemets autour).
+        $if_range_etag = trim($if_range, '"');
+        $if_range_match = ($if_range_etag === $etag);
+      }
+      else {
+        // Comparaison date Last-Modified (RFC 7231).
+        $if_range_date = \DateTime::createFromFormat(\DateTime::RFC7231, $if_range);
+        if ($if_range_date !== FALSE) {
+          $if_range_match = ($if_range_date->getTimestamp() === $last_modified->getTimestamp());
+        }
+      }
     }
 
     // Parse Range: bytes=start-end (un seul intervalle supporté).
@@ -188,27 +215,38 @@ class FileProxyController extends ControllerBase {
     $range_end = $size - 1;
     $is_partial = FALSE;
     $range_header = $request->headers->get('Range', '');
-    $proxy_debug('PROXY serve fid=@fid uri=@uri size=@size range_header="@rh"', [
+    $proxy_debug('PROXY serve fid=@fid uri=@uri size=@size range_header="@rh" if_range="@ir"', [
       '@fid' => $fid,
       '@uri' => $uri,
       '@size' => $size,
       '@rh' => $range_header,
+      '@ir' => $if_range,
     ]);
     if ($size > 0 && preg_match('/bytes=(\d*)-(\d*)/', $range_header, $m)) {
-      $is_partial = TRUE;
-      if ($m[1] !== '') {
-        $range_start = (int) $m[1];
-      }
-      if ($m[2] !== '') {
-        $range_end = (int) $m[2];
-      }
-      // Suffixe : bytes=-N (N derniers octets).
-      if ($m[1] === '' && $m[2] !== '') {
-        $range_start = max(0, $size - (int) $m[2]);
+      if ($if_range !== '' && !$if_range_match) {
+        // Document modifié depuis la version en cache : ignorer le Range,
+        // servir le document entier (200).
+        $is_partial = FALSE;
+        $range_start = 0;
         $range_end = $size - 1;
+        $range_header = '';
       }
-      $range_start = max(0, min($range_start, $size - 1));
-      $range_end = max($range_start, min($range_end, $size - 1));
+      else {
+        $is_partial = TRUE;
+        if ($m[1] !== '') {
+          $range_start = (int) $m[1];
+        }
+        if ($m[2] !== '') {
+          $range_end = (int) $m[2];
+        }
+        // Suffixe : bytes=-N (N derniers octets).
+        if ($m[1] === '' && $m[2] !== '') {
+          $range_start = max(0, $size - (int) $m[2]);
+          $range_end = $size - 1;
+        }
+        $range_start = max(0, min($range_start, $size - 1));
+        $range_end = max($range_start, min($range_end, $size - 1));
+      }
     }
     $length = $size > 0 ? ($range_end - $range_start + 1) : 0;
     $proxy_debug('PROXY computed fid=@fid start=@s end=@e length=@l partial=@p', [
@@ -227,9 +265,10 @@ class FileProxyController extends ControllerBase {
     $headers = [
       'Content-Type' => $mime,
       'Accept-Ranges' => 'bytes',
-      'Cache-Control' => $is_video ? 'private, max-age=86400, must-revalidate' : 'private, max-age=0, must-revalidate',
+      'Cache-Control' => $cache_control,
       'X-Robots-Tag' => 'noindex, nofollow',
       'ETag' => '"' . $etag . '"',
+      'Last-Modified' => $last_modified->format(\DateTime::RFC7231),
       'Content-Length' => (string) $length,
       'Content-Disposition' => ResponseHeaderBag::DISPOSITION_INLINE . '; filename="' . $safe_filename . '"',
     ];
@@ -237,14 +276,18 @@ class FileProxyController extends ControllerBase {
       $headers['Content-Range'] = 'bytes ' . $range_start . '-' . $range_end . '/' . $size;
     }
 
-    // Petits Ranges (< 64 Mo) : requête S3 DIRECTE avec Range explicite.
+    // Petits Ranges (< 8 Mo) : requête S3 DIRECTE avec Range explicite.
     // Évite le ChunkedReader 128 Mo du wrapper (qui télécharge le fichier
     // entier même pour 8 Mo demandés). Le navigateur/player reçoit exactement
     // $length octets, en UNE requête. Profite à tous : rescan, ffprobe,
     // posters, débuts de lecture.
+    //
+    // Le seuil est volontairement bas (8 Mo) : au-delà, le streaming
+    // S3 par chunks (voir readRangeStream()) envoie le premier octet
+    // au navigateur sans attendre le téléchargement complet du range.
     // Gros Ranges (streaming vidéo) : StreamedResponse via wrapper (le
     // range 128 Mo est alors adapté au streaming continu).
-    $direct_threshold = 64 * 1024 * 1024;
+    $direct_threshold = 8 * 1024 * 1024;
     if ($length > 0 && $length <= $direct_threshold) {
       $proxy_debug('PROXY direct S3 fid=@fid range=bytes=@s-@e', [
         '@fid' => $fid,
@@ -252,22 +295,31 @@ class FileProxyController extends ControllerBase {
         '@e' => $range_end,
       ]);
       $t_s3 = microtime(TRUE);
-      $data = $this->presignedUrlGenerator->readRange($uri, $range_start, $range_end);
-      $proxy_debug('PROXY_TIMING fid=@fid etape=readRange_s3 dt=@dt ms', [
+      $stream = $this->presignedUrlGenerator->readRangeStream($uri, $range_start, $range_end);
+      $proxy_debug('PROXY_TIMING fid=@fid etape=readRangeStream_s3 dt=@dt ms', [
         '@fid' => $fid,
         '@dt' => number_format((microtime(TRUE) - $t_s3) * 1000, 2),
       ]);
-      if ($data !== FALSE) {
-        $proxy_debug('PROXY direct OK fid=@fid returned=@n bytes (attendus @l)', [
-          '@fid' => $fid,
-          '@n' => strlen($data),
-          '@l' => $length,
-        ]);
-        $proxy_debug('PROXY_TIMING fid=@fid etape=retour_reponse dt=@dt ms', [
-          '@fid' => $fid,
-          '@dt' => number_format((microtime(TRUE) - $t_proxy) * 1000, 2),
-        ]);
-        return new Response($data, $is_partial ? 206 : 200, $headers);
+      if ($stream !== FALSE) {
+        $response = new StreamedResponse(function () use ($stream, $fid, $proxy_debug, $t_s3, $t_proxy, $is_partial, $headers) {
+          $total = 0;
+          foreach ($stream as $chunk) {
+            echo $chunk;
+            flush();
+            $total += strlen($chunk);
+          }
+          $proxy_debug('PROXY direct OK fid=@fid streamed=@n bytes (attendus @l)', [
+            '@fid' => $fid,
+            '@n' => $total,
+            '@l' => $length,
+          ]);
+          $proxy_debug('PROXY_TIMING fid=@fid etape=retour_reponse dt=@dt ms', [
+            '@fid' => $fid,
+            '@dt' => number_format((microtime(TRUE) - $t_proxy) * 1000, 2),
+          ]);
+        }, $is_partial ? 206 : 200, $headers);
+        $response->setLastModified($last_modified);
+        return $response;
       }
       $proxy_warn('PROXY direct FAILED fid=@fid, fallback wrapper', ['@fid' => $fid]);
       // Fallback : StreamedResponse via wrapper ci-dessous.
