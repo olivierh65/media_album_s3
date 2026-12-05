@@ -171,11 +171,17 @@ class PresignedUrlGenerator {
       return FALSE;
     }
     $debug('READRANGE request @uri bytes=@s-@e', ['@uri' => $uri, '@s' => $start, '@e' => $end]);
+    $t_r0 = microtime(TRUE);
     try {
       $config = $this->configFactory->get('s3fs.settings')->get() ?: [];
       /** @var \Drupal\s3fs\S3fsService $s3fs */
       $s3fs = \Drupal::service('s3fs');
+      $t_client = microtime(TRUE);
       $client = $s3fs->getAmazonS3Client($config);
+      $debug('READRANGE_TIMING @uri etape=get_client dt=@dt ms', [
+        '@uri' => $uri,
+        '@dt' => number_format(($t_client - $t_r0) * 1000, 2),
+      ]);
       $bucket = $config['bucket'] ?? '';
       if (!$bucket) {
         return FALSE;
@@ -184,17 +190,28 @@ class PresignedUrlGenerator {
       if ($key === NULL) {
         return FALSE;
       }
+      $t_get = microtime(TRUE);
       $result = $client->getObject([
         'Bucket' => $bucket,
         'Key' => $key,
         'Range' => 'bytes=' . $start . '-' . $end,
       ]);
+      $debug('READRANGE_TIMING @uri etape=getobject dt=@dt ms key=@k', [
+        '@uri' => $uri,
+        '@dt' => number_format((microtime(TRUE) - $t_get) * 1000, 2),
+        '@k' => $key,
+      ]);
       $body = (string) $result->get('Body');
+      $t_body = microtime(TRUE);
       $debug('READRANGE sent Range=bytes=@s-@e key=@k returned=@n bytes', [
         '@s' => $start,
         '@e' => $end,
         '@k' => $key,
         '@n' => strlen($body),
+      ]);
+      $debug('READRANGE_TIMING @uri etape=lire_body_total dt=@dt ms', [
+        '@uri' => $uri,
+        '@dt' => number_format(($t_body - $t_r0) * 1000, 2),
       ]);
       return $body !== '' ? $body : FALSE;
     }

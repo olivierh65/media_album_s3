@@ -11,7 +11,6 @@ use Drupal\Core\StreamWrapper\StreamWrapperManager;
 use Drupal\media_album_s3\Access\AlbumMediaAccess;
 use Drupal\media_album_s3\Service\PresignedUrlGenerator;
 use Symfony\Component\DependencyInjection\ContainerInterface;
-use Drupal\Core\Routing\TrustedRedirectResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\ResponseHeaderBag;
@@ -124,20 +123,40 @@ class FileProxyController extends ControllerBase {
     $mime = $file->getMimeType() ?: 'application/octet-stream';
     $filename = $file->getFilename() ?: basename($uri);
 
-    // Vidéos : redirect 302 vers URL S3 présignée (TTL 5 min) après contrôle
-    // d'accès. Le navigateur stream DIRECTEMENT depuis S3 (Range natif,
-    // débit S3, cache navigateur standard) au lieu de re-streamer via PHP.
-    // Si le host S3 n'est pas joignable depuis les postes clients (réseau
-    // interne, port fermé), la présignature reste inutilisable : on vérifie
-    // la joignabilité une fois (cache) et on retombe sur le re-stream PHP.
-    if (str_starts_with($mime, 'video/') && $this->presignedUrlGenerator->isReachable()) {
-      $presigned = $this->presignedUrlGenerator->presign($uri, 300, $filename);
-      if ($presigned !== NULL) {
-        // URL externe (S3) : TrustedRedirectResponse requis (les redirects
-        // externes sont bloqués par défaut par Drupal).
-        return new TrustedRedirectResponse($presigned, 302);
+    $album_log = \Drupal::hasService('media_album_av_common.album_logger')
+      ? \Drupal::service('media_album_av_common.album_logger')
+      : NULL;
+    $proxy_debug = function (string $msg, array $ctx = []) use ($album_log): void {
+      if ($album_log) {
+        $album_log->debug('media_album_s3', $msg, $ctx);
       }
-    }
+      else {
+        \Drupal::logger('media_album_s3')->debug($msg, $ctx);
+      }
+    };
+    $proxy_warn = function (string $msg, array $ctx = []) use ($album_log): void {
+      if ($album_log) {
+        $album_log->warning('media_album_s3', $msg, $ctx);
+      }
+      else {
+        \Drupal::logger('media_album_s3')->warning($msg, $ctx);
+      }
+    };
+
+    // Chronométrage détaillé pour diagnostiquer les lenteurs (2s/chunk).
+    $t_proxy = microtime(TRUE);
+    $proxy_debug('PROXY_TIMING fid=@fid etape=debut t=@t0', [
+      '@fid' => $fid,
+      '@t0' => number_format($t_proxy, 6),
+    ]);
+
+    // Le proxy sert TOUJOURS les données côté serveur (requête S3 directe
+    // via readRange() pour les petits Ranges, ou StreamedResponse via le
+    // wrapper albumav:// pour les gros Ranges / streaming vidéo). Plus de
+    // redirection 302 vers une URL S3 présignée : le bucket privé n'est pas
+    // accessible depuis les postes clients, seul le serveur peut joindre S3.
+    // Les en-têtes Range/206 sont respectés ci-dessous pour le seek/seek-bar
+    // du lecteur vidéo.
 
     // Cache navigateur : les fichiers sont immuables (fid stable, contenu
     // remplacé seulement par remux/ré-encodage qui change la taille). On
@@ -169,25 +188,6 @@ class FileProxyController extends ControllerBase {
     $range_end = $size - 1;
     $is_partial = FALSE;
     $range_header = $request->headers->get('Range', '');
-    $album_log = \Drupal::hasService('media_album_av_common.album_logger')
-      ? \Drupal::service('media_album_av_common.album_logger')
-      : NULL;
-    $proxy_debug = function (string $msg, array $ctx = []) use ($album_log): void {
-      if ($album_log) {
-        $album_log->debug('media_album_s3', $msg, $ctx);
-      }
-      else {
-        \Drupal::logger('media_album_s3')->debug($msg, $ctx);
-      }
-    };
-    $proxy_warn = function (string $msg, array $ctx = []) use ($album_log): void {
-      if ($album_log) {
-        $album_log->warning('media_album_s3', $msg, $ctx);
-      }
-      else {
-        \Drupal::logger('media_album_s3')->warning($msg, $ctx);
-      }
-    };
     $proxy_debug('PROXY serve fid=@fid uri=@uri size=@size range_header="@rh"', [
       '@fid' => $fid,
       '@uri' => $uri,
@@ -218,6 +218,10 @@ class FileProxyController extends ControllerBase {
       '@l' => $length,
       '@p' => $is_partial ? 'yes' : 'no',
     ]);
+    $proxy_debug('PROXY_TIMING fid=@fid etape=apres_calcul_range dt=@dt ms', [
+      '@fid' => $fid,
+      '@dt' => number_format((microtime(TRUE) - $t_proxy) * 1000, 2),
+    ]);
 
     $safe_filename = preg_replace('/[^\x20-\x7E]/', '_', $filename);
     $headers = [
@@ -247,12 +251,21 @@ class FileProxyController extends ControllerBase {
         '@s' => $range_start,
         '@e' => $range_end,
       ]);
+      $t_s3 = microtime(TRUE);
       $data = $this->presignedUrlGenerator->readRange($uri, $range_start, $range_end);
+      $proxy_debug('PROXY_TIMING fid=@fid etape=readRange_s3 dt=@dt ms', [
+        '@fid' => $fid,
+        '@dt' => number_format((microtime(TRUE) - $t_s3) * 1000, 2),
+      ]);
       if ($data !== FALSE) {
         $proxy_debug('PROXY direct OK fid=@fid returned=@n bytes (attendus @l)', [
           '@fid' => $fid,
           '@n' => strlen($data),
           '@l' => $length,
+        ]);
+        $proxy_debug('PROXY_TIMING fid=@fid etape=retour_reponse dt=@dt ms', [
+          '@fid' => $fid,
+          '@dt' => number_format((microtime(TRUE) - $t_proxy) * 1000, 2),
         ]);
         return new Response($data, $is_partial ? 206 : 200, $headers);
       }
@@ -260,17 +273,25 @@ class FileProxyController extends ControllerBase {
       // Fallback : StreamedResponse via wrapper ci-dessous.
     }
 
-    $response = new StreamedResponse(function () use ($uri, $range_start, $length, $fid, $proxy_debug) {
+    $response = new StreamedResponse(function () use ($uri, $range_start, $length, $fid, $proxy_debug, $t_proxy) {
       // Lecture homogène via le stream wrapper (tous schemes) : le wrapper
       // S3 (ChunkedReader) gère le Range côté S3, PHP ne fait que relayer.
       // Limite stricte à $length pour ne jamais télécharger au-delà du
       // Range demandé.
-      $proxy_debug('PROXY wrapper fid=@fid start=@s length=@l', [
+      $t_wrap = microtime(TRUE);
+      $proxy_debug('PROXY wrapper fid=@fid start=@s length=@l t_debut=@t dt=@dt ms', [
         '@fid' => $fid,
         '@s' => $range_start,
         '@l' => $length,
+        '@t' => number_format($t_wrap, 6),
+        '@dt' => number_format(($t_wrap - $t_proxy) * 1000, 2),
       ]);
       $fh = @fopen($uri, 'rb');
+      $t_fopen = microtime(TRUE);
+      $proxy_debug('PROXY_TIMING fid=@fid etape=fopen dt=@dt ms', [
+        '@fid' => $fid,
+        '@dt' => number_format(($t_fopen - $t_wrap) * 1000, 2),
+      ]);
       if (!$fh) {
         return;
       }
@@ -280,6 +301,7 @@ class FileProxyController extends ControllerBase {
       }
       $remaining = $length;
       $chunk = 8192 * 128;
+      $t_loop = microtime(TRUE);
       while ($remaining > 0 && !feof($fh)) {
         $data = fread($fh, (int) min($chunk, $remaining));
         if ($data === FALSE || $data === '') {
@@ -289,6 +311,16 @@ class FileProxyController extends ControllerBase {
         flush();
         $remaining -= strlen($data);
       }
+      $t_end = microtime(TRUE);
+      $proxy_debug('PROXY_TIMING fid=@fid etape=boucle_fread dt=@dt ms remaining=@r', [
+        '@fid' => $fid,
+        '@dt' => number_format(($t_end - $t_loop) * 1000, 2),
+        '@r' => $remaining,
+      ]);
+      $proxy_debug('PROXY_TIMING fid=@fid etape=fin_wrapper dt=@dt ms', [
+        '@fid' => $fid,
+        '@dt' => number_format(($t_end - $t_proxy) * 1000, 2),
+      ]);
       fclose($fh);
     }, $is_partial ? 206 : 200, $headers);
     $response->setLastModified($last_modified);
