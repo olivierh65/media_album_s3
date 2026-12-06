@@ -1,4 +1,8 @@
 services:
+  logger.channel.media_album_s3:
+    class: Drupal\Core\Logger\LoggerChannel
+    factory: ['@logger.factory', 'get']
+    arguments: ['media_album_s3']
   stream_wrapper.albumav:
     class: Drupal\media_album_s3\StreamWrapper\AlbumsStream
     tags:
@@ -9,6 +13,12 @@ services:
   media_album_s3.thumbnail_storage:
     class: Drupal\media_album_s3\Service\ThumbnailStorage
     arguments: ['@config.factory']
+  media_album_s3.derivative_generator:
+    class: Drupal\media_album_s3\Service\DerivativeGenerator
+    arguments: ['@image.factory', '@file_system', '@stream_wrapper_manager', '@logger.factory']
   media_album_s3.presigned_url_generator:
     class: Drupal\media_album_s3\Service\PresignedUrlGenerator
     arguments: ['@config.factory']
+  media_album_s3.video_thumbnail_generator:
+    class: Drupal\media_album_s3\Service\VideoThumbnailGenerator
+    arguments: ['@media_album_s3.thumbnail_storage', '@file_system', '@logger.channel.media_album_s3', '@config.factory']

@@ -8,12 +8,10 @@ use Drupal\Core\Controller\ControllerBase;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\File\FileSystemInterface;
 use Drupal\Core\Lock\LockBackendInterface;
-use Drupal\Core\Logger\LoggerChannelFactoryInterface;
 use Drupal\Core\Session\AccountInterface;
-use Drupal\Core\StreamWrapper\StreamWrapperManagerInterface;
-use Drupal\Core\Image\ImageFactory;
 use Drupal\image\ImageStyleInterface;
 use Drupal\media_album_s3\Access\AlbumMediaAccess;
+use Drupal\media_album_s3\Service\DerivativeGenerator;
 use Drupal\media_album_s3\Service\ThumbnailStorage;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\HttpFoundation\Request;
@@ -66,11 +64,11 @@ class ImageStyleProxyController extends ControllerBase {
   protected $lock;
 
   /**
-   * The stream wrapper manager.
+   * The derivative generator.
    *
-   * @var \Drupal\Core\StreamWrapper\StreamWrapperManagerInterface
+   * @var \Drupal\media_album_s3\Service\DerivativeGenerator
    */
-  protected $streamWrapperManager;
+  protected $derivativeGenerator;
 
   /**
    * The MIME type guesser.
@@ -80,32 +78,16 @@ class ImageStyleProxyController extends ControllerBase {
   protected $mimeTypeGuesser;
 
   /**
-   * The image factory.
-   *
-   * @var \Drupal\Core\Image\ImageFactory
-   */
-  protected $imageFactory;
-
-  /**
-   * The logger factory.
-   *
-   * @var \Drupal\Core\Logger\LoggerChannelFactoryInterface
-   */
-  protected $loggerFactory;
-
-  /**
    * Constructs an ImageStyleProxyController object.
    */
-  public function __construct(EntityTypeManagerInterface $entity_type_manager, AlbumMediaAccess $album_access, ThumbnailStorage $thumbnail_storage, FileSystemInterface $file_system, LockBackendInterface $lock, StreamWrapperManagerInterface $stream_wrapper_manager, MimeTypeGuesserInterface $mime_type_guesser, ImageFactory $image_factory, LoggerChannelFactoryInterface $logger_factory) {
+  public function __construct(EntityTypeManagerInterface $entity_type_manager, AlbumMediaAccess $album_access, ThumbnailStorage $thumbnail_storage, FileSystemInterface $file_system, LockBackendInterface $lock, MimeTypeGuesserInterface $mime_type_guesser, DerivativeGenerator $derivative_generator) {
     $this->entityTypeManager = $entity_type_manager;
     $this->albumAccess = $album_access;
     $this->thumbnailStorage = $thumbnail_storage;
     $this->fileSystem = $file_system;
     $this->lock = $lock;
-    $this->streamWrapperManager = $stream_wrapper_manager;
     $this->mimeTypeGuesser = $mime_type_guesser;
-    $this->imageFactory = $image_factory;
-    $this->loggerFactory = $logger_factory;
+    $this->derivativeGenerator = $derivative_generator;
   }
 
   /**
@@ -118,10 +100,8 @@ class ImageStyleProxyController extends ControllerBase {
       $container->get('media_album_s3.thumbnail_storage'),
       $container->get('file_system'),
       $container->get('lock'),
-      $container->get('stream_wrapper_manager'),
       $container->get('file.mime_type.guesser'),
-      $container->get('image.factory'),
-      $container->get('logger.factory')
+      $container->get('media_album_s3.derivative_generator')
     );
   }
 
@@ -199,88 +179,14 @@ class ImageStyleProxyController extends ControllerBase {
         return;
       }
 
-      $directory = $this->fileSystem->dirname($derivative_uri);
-      if (!is_dir($directory) && !@$this->fileSystem->mkdir($directory, NULL, TRUE)) {
-        $this->loggerFactory->get('media_album_s3')->error('Impossible de préparer le répertoire de vignettes @directory pour la source @source (@derivative).', [
-          '@directory' => $directory,
-          '@source' => $source_uri,
-          '@derivative' => $derivative_uri,
-        ]);
-        throw new HttpException(500, 'Impossible de préparer le répertoire de vignettes : ' . $directory);
-      }
-
-      // Chemin standard du core en premier : il gère les permissions et les
-      // cas limites. En cas d'échec lié au chmod sur un dossier existant
-      // (ex. dossier créé en CLI, inscriptible via ACL mais chmod refusé),
-      // on bascule sur la variante sans chmod.
-      try {
-        $created = $style->createDerivative($source_uri, $derivative_uri);
-      }
-      catch (\Throwable $e) {
-        $created = FALSE;
-        $this->loggerFactory->get('media_album_s3')->warning('Échec de ImageStyle::createDerivative() pour @source (@derivative) : @message. Bascule sur la génération sans chmod.', [
-          '@source' => $source_uri,
-          '@derivative' => $derivative_uri,
-          '@message' => $e->getMessage(),
-        ]);
-      }
-
-      if (!$created) {
-        $this->loggerFactory->get('media_album_s3')->warning('ImageStyle::createDerivative() a échoué pour @source (@derivative). Bascule sur la génération sans chmod.', [
-          '@source' => $source_uri,
-          '@derivative' => $derivative_uri,
-        ]);
-        $created = $this->createDerivativeWithoutChmod($style, $source_uri, $derivative_uri);
-      }
-
-      if (!$created) {
+      if (!$this->derivativeGenerator->generate($style, $source_uri, $derivative_uri)) {
         throw new HttpException(500, 'Impossible de générer la vignette.');
       }
 
-      $this->waitForFile($derivative_uri);
+      $this->derivativeGenerator->waitForFile($derivative_uri);
     }
     finally {
       $this->lock->release($lock_name);
-    }
-  }
-
-  /**
-   * Creates a derivative without forcing chmod on existing directories.
-   *
-   * Same logic as ImageStyle::createDerivative(), except the destination
-   * directory is created via mkdir() without MODIFY_PERMISSIONS: when the
-   * directory belongs to another user (ex. created via CLI), the core chmod
-   * fails and createDerivative() returns FALSE even though the directory is
-   * writable through ACLs.
-   */
-  protected function createDerivativeWithoutChmod(ImageStyleInterface $style, string $source_uri, string $derivative_uri): bool {
-    $image = $this->imageFactory->get($source_uri);
-    if (!$image->isValid()) {
-      return FALSE;
-    }
-
-    $directory = $this->fileSystem->dirname($derivative_uri);
-    if (!is_dir($directory) && !@$this->fileSystem->mkdir($directory, NULL, TRUE)) {
-      return FALSE;
-    }
-
-    foreach ($style->getEffects() as $effect) {
-      $effect->applyEffect($image);
-    }
-
-    return (bool) $image->save($derivative_uri);
-  }
-
-  /**
-   * Waits for an S3 object to become available.
-   */
-  protected function waitForFile(string $uri): void {
-    $wrapper = $this->streamWrapperManager->getViaUri($uri);
-    if ($wrapper && method_exists($wrapper, 'waitUntilFileExists')) {
-      $wrapper->waitUntilFileExists($uri);
-    }
-    else {
-      clearstatcache(TRUE, $uri);
     }
   }
 
