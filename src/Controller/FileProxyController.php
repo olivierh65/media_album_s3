@@ -165,7 +165,7 @@ class FileProxyController extends ControllerBase {
     // morceaux, avec support Range/206 manuel.
     $is_video = str_starts_with($mime, 'video/');
     $size = (int) $file->getSize();
-    $etag = md5($fid . '-' . $size . '-' . $file->getChangedTime());
+    $etag = hash('sha256', $fid . '-' . $size . '-' . $file->getChangedTime());
     $last_modified = \DateTime::createFromImmutable($file->getChangedTime() ? (new \DateTimeImmutable())->setTimestamp($file->getChangedTime()) : new \DateTimeImmutable());
 
     // Cache navigateur renforcé : les fichiers sont immuables (fid stable,
