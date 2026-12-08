@@ -4,24 +4,38 @@ on:
   push:
     branches:
       - main
-
+  workflow_dispatch:
 
 jobs:
   build:
     name: Build and analyze
     runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
 
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
+          fetch-depth: 0
+
+      # 1. Exécution de Semgrep (via Docker) pour générer le rapport SARIF
+      - name: Run Semgrep scan
+        run: |
+          docker run --rm -w /src -v "${{ github.workspace }}:/src" semgrep/semgrep \
+            semgrep scan --config auto --sarif --output=/src/semgrep.sarif
+
+      # 2. Envoi des alertes dans GitHub Security (optionnel, vous pouvez garder les deux)
+      - name: Upload SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: semgrep.sarif
+
+      # 3. Analyse SonarQube incluant le rapport Semgrep
       - uses: SonarSource/sonarqube-scan-action@v8
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
-      # If you wish to fail your job when the Quality Gate is red, uncomment the
-      # following lines. This would typically be used to fail a deployment.
-      # - uses: SonarSource/sonarqube-quality-gate-action@cf038b0e0cdecfa9e56c198bbb7d21d751d62c3b # v1.2.0
-      #   timeout-minutes: 5
-      #   env:
-      #     SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.sarifReportPaths=semgrep.sarif
