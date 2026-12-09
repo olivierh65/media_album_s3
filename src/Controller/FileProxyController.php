@@ -10,6 +10,7 @@ use Drupal\Core\Session\AccountInterface;
 use Drupal\Core\StreamWrapper\StreamWrapperManager;
 use Drupal\media_album_s3\Access\AlbumMediaAccess;
 use Drupal\media_album_s3\Service\PresignedUrlGenerator;
+use Drupal\media_album_s3\Service\RemoteFileStatusService;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -42,10 +43,18 @@ class FileProxyController extends ControllerBase {
    */
   protected $presignedUrlGenerator;
 
-  public function __construct(EntityTypeManagerInterface $entity_type_manager, AlbumMediaAccess $album_access, PresignedUrlGenerator $presigned_url_generator) {
+  /**
+   * The authoritative remote file status service.
+   *
+   * @var \Drupal\media_album_s3\Service\RemoteFileStatusService|null
+   */
+  protected $remoteFileStatus;
+
+  public function __construct(EntityTypeManagerInterface $entity_type_manager, AlbumMediaAccess $album_access, PresignedUrlGenerator $presigned_url_generator, ?RemoteFileStatusService $remote_file_status = NULL) {
     $this->entityTypeManager = $entity_type_manager;
     $this->albumAccess = $album_access;
     $this->presignedUrlGenerator = $presigned_url_generator;
+    $this->remoteFileStatus = $remote_file_status;
   }
 
   /**
@@ -55,7 +64,8 @@ class FileProxyController extends ControllerBase {
     return new static(
       $container->get('entity_type.manager'),
       $container->get('media_album_s3.album_access'),
-      $container->get('media_album_s3.presigned_url_generator')
+      $container->get('media_album_s3.presigned_url_generator'),
+      $container->has('media_album_s3.remote_file_status') ? $container->get('media_album_s3.remote_file_status') : NULL
     );
   }
 
@@ -165,6 +175,17 @@ class FileProxyController extends ControllerBase {
     // morceaux, avec support Range/206 manuel.
     $is_video = str_starts_with($mime, 'video/');
     $size = (int) $file->getSize();
+    if ($size <= 0 && $this->remoteFileStatus !== NULL) {
+      // Files uploaded directly to the bucket may have no recorded size
+      // (filesize NULL in DB): a 0 size here produced an empty 200 response
+      // (Content-Length: 0, no Range handling) that video players reject
+      // with DEMUXER_ERROR_COULD_NOT_OPEN. Fall back to the authoritative
+      // S3 listing size.
+      $status = $this->remoteFileStatus->getStatus($uri);
+      if ($status['known'] && $status['exists'] === TRUE && $status['size'] > 0) {
+        $size = $status['size'];
+      }
+    }
     $etag = hash('sha256', $fid . '-' . $size . '-' . $file->getChangedTime());
     $last_modified = \DateTime::createFromImmutable($file->getChangedTime() ? (new \DateTimeImmutable())->setTimestamp($file->getChangedTime()) : new \DateTimeImmutable());
 

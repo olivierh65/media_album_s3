@@ -9,6 +9,7 @@ use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\Core\StreamWrapper\StreamWrapperManager;
 use Drupal\file\FileInterface;
+use Drupal\media_album_s3\Service\ThumbnailStorage;
 
 /**
  * Vérifie l'accès à un fichier albumav:// via le média puis le node.
@@ -35,9 +36,17 @@ class AlbumMediaAccess {
    */
   protected $fieldManager;
 
-  public function __construct(EntityTypeManagerInterface $entity_type_manager, EntityFieldManagerInterface $field_manager) {
+  /**
+   * The thumbnail storage resolver (generated-thumbnail resolution).
+   *
+   * @var \Drupal\media_album_s3\Service\ThumbnailStorage|null
+   */
+  protected $thumbnailStorage;
+
+  public function __construct(EntityTypeManagerInterface $entity_type_manager, EntityFieldManagerInterface $field_manager, ?ThumbnailStorage $thumbnail_storage = NULL) {
     $this->entityTypeManager = $entity_type_manager;
     $this->fieldManager = $field_manager;
+    $this->thumbnailStorage = $thumbnail_storage;
   }
 
   /**
@@ -103,6 +112,20 @@ class AlbumMediaAccess {
     $media_list = $thumbnail_only
       ? $this->findReferencingMediaThumbnails((int) $file->id())
       : $this->findReferencingMedia((int) $file->id());
+
+    // Generated video thumbnails (private://albumav_thumbnails/video/...
+    // or albumav://thumbnails/video/...) are file entities created by the
+    // thumbnail generator/plugin but are NOT referenced by any media
+    // "thumbnail" field: album rendering computes their URI from the
+    // source video (see ProcessAlbumTrait), and the media thumbnail field
+    // keeps the core placeholder. Without this fallback every derivative
+    // of such a thumbnail is denied (403 from the image style delivery
+    // controller). Resolve the source video by recomputing its
+    // deterministic thumbnail URI, then apply the usual media/node rules
+    // to the medias referencing that source.
+    if ($thumbnail_only && empty($media_list)) {
+      $media_list = $this->findMediaByGeneratedThumbnail($file);
+    }
 
     if ($bypass && $media_list) {
       $result = AccessResult::allowed()
@@ -285,6 +308,79 @@ class AlbumMediaAccess {
     return $mids
       ? array_values($this->entityTypeManager->getStorage('media')->loadMultiple($mids))
       : [];
+  }
+
+  /**
+   * Médias producteurs d'une vignette vidéo générée orpheline de champ.
+   *
+   * Les vignettes vidéo générées (fid créé par VideoThumbnailGenerator ou
+   * par le plugin AlbumVideoThumbnail) ne sont référencées par aucun champ
+   * "thumbnail" : le rendu recalcule leur URI depuis la vidéo source
+   * (arborescence préservée, nom = basename assaini + '-' + sha256(uri
+   * source)[0:16] + '.png'). On retrouve donc la source en listant les
+   * fichiers du même dossier et en comparant l'URI calculée à celle du
+   * fichier demandé, puis on applique les règles habituelles sur les
+   * médias référençant cette source.
+   *
+   * @param \Drupal\file\FileInterface $file
+   *   Fichier vignette demandé.
+   *
+   * @return \Drupal\media\MediaInterface[]
+   *   Médias référençant la vidéo source de cette vignette.
+   */
+  protected function findMediaByGeneratedThumbnail(FileInterface $file): array {
+    if ($this->thumbnailStorage === NULL) {
+      return [];
+    }
+
+    $uri = $file->getFileUri();
+    $scheme = StreamWrapperManager::getScheme($uri);
+    if (!in_array($scheme, ['private', 'albumav'], TRUE)) {
+      return [];
+    }
+
+    $parts = explode('/', trim((string) StreamWrapperManager::getTarget($uri), '/'));
+    // Expected shape: {albumav_thumbnails|thumbnails}/video/{dir}/{file}.
+    if (!in_array($parts[0] ?? '', ['albumav_thumbnails', 'thumbnails'], TRUE)
+      || ($parts[1] ?? '') !== 'video') {
+      return [];
+    }
+
+    $relative = implode('/', array_slice($parts, 2));
+    $directory = trim((string) pathinfo($relative, PATHINFO_DIRNAME), '/');
+    $directory = ($directory === '' || $directory === '.') ? '' : $directory . '/';
+
+    $found = [];
+    foreach (['albumav', 'private'] as $source_scheme) {
+      try {
+        $fids = $this->entityTypeManager->getStorage('file')->getQuery()
+          ->accessCheck(FALSE)
+          ->condition('uri', $source_scheme . '://' . $directory, 'STARTS_WITH')
+          ->range(0, 200)
+          ->execute();
+      }
+      catch (\Throwable $e) {
+        continue;
+      }
+      if (empty($fids)) {
+        continue;
+      }
+      foreach ($this->entityTypeManager->getStorage('file')->loadMultiple($fids) as $candidate) {
+        try {
+          if ($this->thumbnailStorage->getVideoThumbnailUri($candidate->getFileUri()) !== $uri) {
+            continue;
+          }
+        }
+        catch (\Throwable $e) {
+          continue;
+        }
+        foreach ($this->findReferencingMedia((int) $candidate->id()) as $media) {
+          $found[$media->id()] = $media;
+        }
+      }
+    }
+
+    return array_values($found);
   }
 
   /**

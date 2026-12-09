@@ -153,7 +153,7 @@ function media_album_s3_s3fs_command_params_alter(array &$params) {
 }
 
 /**
- * Grants access to local album thumbnails stored in private://.
+ * Grants access to album thumbnails stored in private:// or albumav://.
  */
 function media_album_s3_file_download($uri) {
   $source_uri = _media_album_s3_local_thumbnail_source_uri($uri);
@@ -190,15 +190,20 @@ function media_album_s3_file_download($uri) {
 }
 
 /**
- * Resolves a local private:// thumbnail or derivative URI to its source file.
+ * Resolves a thumbnail or derivative URI to its source file.
  *
- * This intentionally accepts any private:// file, not only the module's
- * albumav_thumbnails directory, so existing media thumbnails keep working.
+ * Handles:
+ * - private://albumav_thumbnails/styles/{style}/albumav/{path} (local mode)
+ * - private://albumav_thumbnails/styles/{style}/private/{path} (core private)
+ * - albumav://thumbnails/styles/{style}/albumav/{path} (S3 mode)
+ * - private://{path} (standalone thumbnails)
+ *
  * The caller must still prove that the file is referenced by a media
  * "thumbnail" field before granting access.
  */
 function _media_album_s3_local_thumbnail_source_uri($uri): ?string {
-  if (StreamWrapperManager::getScheme($uri) !== 'private') {
+  $scheme = StreamWrapperManager::getScheme($uri);
+  if (!in_array($scheme, ['private', 'albumav'], TRUE)) {
     return NULL;
   }
 
@@ -207,21 +212,30 @@ function _media_album_s3_local_thumbnail_source_uri($uri): ?string {
     return NULL;
   }
 
-  if (!str_starts_with($target, 'styles/')) {
+  // Strip thumbnails prefix for S3 mode (albumav://thumbnails/...).
+  $offset = 0;
+  $parts = explode('/', $target);
+  if (($parts[0] ?? '') === 'thumbnails' || ($parts[0] ?? '') === 'albumav_thumbnails') {
+    $offset = 1;
+  }
+
+  if (($parts[$offset] ?? '') !== 'styles') {
     return $uri;
   }
 
-  $parts = explode('/', $target);
-  if (($parts[2] ?? '') !== 'private') {
+  // Support both private:// sources (core) and albumav:// sources
+  // (relocated to private://albumav_thumbnails/...).
+  $source_scheme = $parts[$offset + 2] ?? '';
+  if ($source_scheme !== 'private' && $source_scheme !== 'albumav') {
     return NULL;
   }
 
-  $source_target = implode('/', array_slice($parts, 3));
+  $source_target = implode('/', array_slice($parts, $offset + 3));
   if ($source_target === '') {
     return NULL;
   }
 
-  $source_uri = 'private://' . $source_target;
+  $source_uri = $source_scheme . '://' . $source_target;
   if (!file_exists($source_uri)) {
     $converted_uri = ImageStyleDownloadController::getUriWithoutConvertedExtension($source_uri);
     if ($converted_uri !== $source_uri && file_exists($converted_uri)) {

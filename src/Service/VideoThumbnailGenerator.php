@@ -45,12 +45,20 @@ class VideoThumbnailGenerator {
   protected $ffmpegConfig;
 
   /**
+   * The authoritative remote file status service.
+   *
+   * @var \Drupal\media_album_s3\Service\RemoteFileStatusService|null
+   */
+  protected $remoteFileStatus;
+
+  /**
    * Constructs a VideoThumbnailGenerator object.
    */
-  public function __construct(ThumbnailStorage $thumbnail_storage, FileSystemInterface $file_system, LoggerInterface $logger, ConfigFactoryInterface $config_factory) {
+  public function __construct(ThumbnailStorage $thumbnail_storage, FileSystemInterface $file_system, LoggerInterface $logger, ConfigFactoryInterface $config_factory, ?RemoteFileStatusService $remote_file_status = NULL) {
     $this->thumbnailStorage = $thumbnail_storage;
     $this->fileSystem = $file_system;
     $this->logger = $logger;
+    $this->remoteFileStatus = $remote_file_status;
     $config = $config_factory->get('media_thumbnails_video.settings');
     $this->ffmpegConfig = [
       'timeout' => $config->get('timeout'),
@@ -92,8 +100,12 @@ class VideoThumbnailGenerator {
     // Determine destination URI.
     $destination_uri = $this->thumbnailStorage->getVideoThumbnailUri($source_uri, $album_id);
 
-    // Check if thumbnail already exists.
-    if (file_exists($destination_uri)) {
+    // Check if thumbnail already exists. file_exists() is unreliable for
+    // S3-backed destinations (s3fs metadata cache); an unknown status
+    // counts as "not there" and simply triggers a regeneration.
+    if ($this->remoteFileStatus !== NULL
+      ? $this->remoteFileStatus->exists($destination_uri)
+      : file_exists($destination_uri)) {
       // Return existing file entity if it exists, or create one.
       $existing_file = \Drupal::entityTypeManager()->getStorage('file')->loadByProperties(['uri' => $destination_uri]);
       if (!empty($existing_file)) {
@@ -104,13 +116,22 @@ class VideoThumbnailGenerator {
         'uri' => $destination_uri,
         'status' => 1,
       ]);
+      // Authoritative size from the bucket listing: core preSave() would
+      // rely on filesize($uri), unreliable on S3-backed schemes.
+      $known_size = $this->remoteFileStatus?->getStatus($destination_uri)['size'] ?? NULL;
+      if ($known_size !== NULL && $known_size > 0) {
+        $file->setSize((int) $known_size);
+      }
       $file->save();
       return $file;
     }
 
     // Prepare destination directory.
     $directory = $this->fileSystem->dirname($destination_uri);
-    if (!file_exists($directory)) {
+    $directory_missing = $this->remoteFileStatus !== NULL
+      ? $this->remoteFileStatus->isKnownMissing($directory)
+      : !file_exists($directory);
+    if ($directory_missing) {
       if (!$this->fileSystem->prepareDirectory($directory, FileSystemInterface::CREATE_DIRECTORY)) {
         $this->logger->error('Failed to prepare video thumbnail directory @dir', ['@dir' => $directory]);
         return NULL;
@@ -123,25 +144,92 @@ class VideoThumbnailGenerator {
     }
 
     // Copy source video to a local temporary file for FFMpeg.
+    // Use chunked reads with retries for large files via rclone proxy.
     $local_source = $this->generateTempFilename('video_src_', '.mp4');
-    $source_stream = fopen($source_uri, 'rb');
-    if (!$source_stream) {
-      $this->logger->error('Failed to open video source stream @path', ['@path' => $source_uri]);
-      @unlink($local_source);
-      return NULL;
+    $chunk_size = 8192;
+    $max_retries = 3;
+    $retry_count = 0;
+    $total_copied = 0;
+    $source_size = (int) @filesize($source_uri);
+    if ($this->remoteFileStatus !== NULL) {
+      // The wrapper size comes from the s3fs cache; prefer the size from
+      // the real bucket listing when it is known.
+      $source_status = $this->remoteFileStatus->getStatus($source_uri);
+      if ($source_status['known'] && $source_status['size'] > 0) {
+        $source_size = $source_status['size'];
+      }
     }
-    $dest_stream = fopen($local_source, 'wb');
-    if (!$dest_stream) {
-      $this->logger->error('Failed to create local temp file @path', ['@path' => $local_source]);
+
+    $copy_success = FALSE;
+    while ($retry_count < $max_retries && !$copy_success) {
+      $source_stream = @fopen($source_uri, 'rb');
+      if (!$source_stream) {
+        $retry_count++;
+        if ($retry_count >= $max_retries) {
+          $this->logger->error('Failed to open video source stream @path after @retries retries', [
+            '@path' => $source_uri,
+            '@retries' => $max_retries,
+          ]);
+          @unlink($local_source);
+          return NULL;
+        }
+        sleep(1);
+        continue;
+      }
+      $dest_stream = @fopen($local_source, $total_copied > 0 ? 'ab' : 'wb');
+      if (!$dest_stream) {
+        fclose($source_stream);
+        $this->logger->error('Failed to create local temp file @path', ['@path' => $local_source]);
+        @unlink($local_source);
+        return NULL;
+      }
+
+      // Seek to resume from last position on retry.
+      if ($total_copied > 0) {
+        if (fseek($source_stream, $total_copied) !== 0) {
+          fclose($source_stream);
+          fclose($dest_stream);
+          $this->logger->error('Failed to seek video source to offset @offset', ['@offset' => $total_copied]);
+          @unlink($local_source);
+          return NULL;
+        }
+      }
+
+      $success = TRUE;
+      while (!feof($source_stream)) {
+        $chunk = fread($source_stream, $chunk_size);
+        if ($chunk === FALSE) {
+          $success = FALSE;
+          break;
+        }
+        if ($chunk === '') {
+          break;
+        }
+        if (fwrite($dest_stream, $chunk) === FALSE) {
+          $success = FALSE;
+          break;
+        }
+        $total_copied += strlen($chunk);
+      }
+
       fclose($source_stream);
-      @unlink($local_source);
-      return NULL;
+      fclose($dest_stream);
+
+      if ($success && ($source_size === 0 || $total_copied >= $source_size)) {
+        $copy_success = TRUE;
+      }
+      elseif ($retry_count < $max_retries - 1) {
+        $retry_count++;
+        sleep(2);
+      }
     }
-    $copied = stream_copy_to_stream($source_stream, $dest_stream);
-    fclose($source_stream);
-    fclose($dest_stream);
-    if ($copied === 0) {
-      $this->logger->error('Failed to copy video source to local temp file');
+
+    if (!$copy_success) {
+      $this->logger->error('Failed to copy video source to local temp file after @retries retries. Copied: @copied / @size bytes', [
+        '@retries' => $max_retries,
+        '@copied' => $total_copied,
+        '@size' => $source_size,
+      ]);
       @unlink($local_source);
       return NULL;
     }
@@ -176,6 +264,11 @@ class VideoThumbnailGenerator {
         }
       }
 
+      // Capture the generated size before the move: afterwards only the
+      // (possibly S3-backed) destination remains, whose filesize() core
+      // preSave() cannot be trusted to read back.
+      $thumbnail_size = @filesize($temp_file);
+
       // Move temporary file to destination.
       if (!$this->fileSystem->move($temp_file, $destination_uri, FileSystemInterface::EXISTS_REPLACE)) {
         $this->logger->error('Failed to move video thumbnail from @src to @dst', [
@@ -190,6 +283,11 @@ class VideoThumbnailGenerator {
         return NULL;
       }
 
+      // The thumbnail was just written: drop any memoised listing so later
+      // existence checks in this request see the new object instead of a
+      // stale "missing" (or the pre-regeneration state).
+      $this->remoteFileStatus?->invalidate($destination_uri);
+
       // Clean up local source copy.
       @unlink($local_source);
 
@@ -198,6 +296,9 @@ class VideoThumbnailGenerator {
         'uri' => $destination_uri,
         'status' => 1,
       ]);
+      if ($thumbnail_size !== FALSE && $thumbnail_size > 0) {
+        $file->setSize((int) $thumbnail_size);
+      }
       $file->save();
 
       $this->logger->notice('Generated video thumbnail for @source at @destination', [

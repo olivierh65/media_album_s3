@@ -49,13 +49,24 @@ class DerivativeGenerator {
   protected LoggerChannelFactoryInterface $loggerFactory;
 
   /**
+   * The authoritative remote file status service.
+   *
+   * Makes derivative existence checks reliable for S3-backed schemes,
+   * where file_exists() answers from the stale s3fs metadata cache.
+   *
+   * @var \Drupal\media_album_s3\Service\RemoteFileStatusService|null
+   */
+  protected ?RemoteFileStatusService $remoteFileStatus;
+
+  /**
    * Constructs a DerivativeGenerator object.
    */
-  public function __construct(ImageFactory $image_factory, FileSystemInterface $file_system, StreamWrapperManagerInterface $stream_wrapper_manager, LoggerChannelFactoryInterface $logger_factory) {
+  public function __construct(ImageFactory $image_factory, FileSystemInterface $file_system, StreamWrapperManagerInterface $stream_wrapper_manager, LoggerChannelFactoryInterface $logger_factory, ?RemoteFileStatusService $remote_file_status = NULL) {
     $this->imageFactory = $image_factory;
     $this->fileSystem = $file_system;
     $this->streamWrapperManager = $stream_wrapper_manager;
     $this->loggerFactory = $logger_factory;
+    $this->remoteFileStatus = $remote_file_status;
   }
 
   /**
@@ -72,7 +83,7 @@ class DerivativeGenerator {
    *   TRUE when the derivative exists after generation, FALSE otherwise.
    */
   public function generate(ImageStyleInterface $style, string $source_uri, string $derivative_uri): bool {
-    if (file_exists($derivative_uri)) {
+    if ($this->derivativeExists($derivative_uri)) {
       return TRUE;
     }
 
@@ -118,7 +129,12 @@ class DerivativeGenerator {
     }
 
     $directory = $this->fileSystem->dirname($derivative_uri);
-    if (!is_dir($directory) && !@$this->fileSystem->mkdir($directory, NULL, TRUE)) {
+    // is_dir() answers from the s3fs cache for remote schemes; only create
+    // the directory when it is known to be missing.
+    $directory_missing = $this->remoteFileStatus !== NULL
+      ? $this->remoteFileStatus->isKnownMissing($directory)
+      : !is_dir($directory);
+    if ($directory_missing && !@$this->fileSystem->mkdir($directory, NULL, TRUE)) {
       $this->loggerFactory->get('media_album_s3')->error(
         'Unable to prepare the derivative directory @directory for @source (@derivative).',
         [
@@ -162,6 +178,20 @@ class DerivativeGenerator {
     else {
       clearstatcache(TRUE, $uri);
     }
+  }
+
+  /**
+   * Returns TRUE when the derivative is known to exist.
+   *
+   * An unknown status (S3 unreachable) counts as "not there": regenerating
+   * a derivative is harmless, unlike skipping a needed generation because
+   * a stale cache claimed the file was missing.
+   */
+  protected function derivativeExists(string $uri): bool {
+    if ($this->remoteFileStatus !== NULL) {
+      return $this->remoteFileStatus->exists($uri);
+    }
+    return file_exists($uri);
   }
 
 }

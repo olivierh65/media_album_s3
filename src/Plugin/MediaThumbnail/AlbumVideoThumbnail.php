@@ -120,8 +120,13 @@ class AlbumVideoThumbnail extends MediaThumbnailBase {
         'uri' => $destination_uri,
         'status' => 1,
         'filemime' => 'image/png',
-        'size' => $size,
       ]);
+      // 'size' is not a File field: record it through setSize(). Without
+      // this, core preSave() alone fills it via filesize($uri), which
+      // fails on S3-backed destinations and leaves the size NULL.
+      if ($size > 0) {
+        $file->setSize((int) $size);
+      }
 
       try {
         $file->save();
@@ -180,25 +185,75 @@ class AlbumVideoThumbnail extends MediaThumbnailBase {
       @unlink($temp_file);
       return NULL;
     }
-    $temporary_paths[] = $video_path;
+      $temporary_paths[] = $video_path;
 
-    $source_handle = @fopen($source_uri, 'rb');
-    $destination_handle = @fopen($video_path, 'wb');
-    if (!$source_handle || !$destination_handle) {
-      if ($source_handle) {
+      // Copy with chunked reads and retries for large files via rclone proxy.
+      // stream_copy_to_stream() can timeout on large files (500MB+ WhatsApp videos).
+      $chunk_size = 8192;
+      $max_retries = 3;
+      $retry_count = 0;
+      $total_copied = 0;
+      $source_size = (int) @filesize($source_uri);
+
+      while ($retry_count < $max_retries) {
+        $source_handle = @fopen($source_uri, 'rb');
+        if (!$source_handle) {
+          $retry_count++;
+          if ($retry_count >= $max_retries) {
+        return NULL;
+          }
+          sleep(1);
+          continue;
+        }
+
+        $destination_handle = @fopen($video_path, 'wb');
+        if (!$destination_handle) {
+          fclose($source_handle);
+          return NULL;
+        }
+
+        // Seek to resume from last position on retry.
+        if ($total_copied > 0) {
+          if (fseek($source_handle, $total_copied) !== 0 || fseek($destination_handle, $total_copied) !== 0) {
+            fclose($source_handle);
+            fclose($destination_handle);
+            return NULL;
+          }
+        }
+
+        $success = TRUE;
+        while (!feof($source_handle)) {
+          $chunk = fread($source_handle, $chunk_size);
+          if ($chunk === FALSE) {
+            $success = FALSE;
+            break;
+          }
+          if ($chunk === '') {
+            break;
+          }
+          if (fwrite($destination_handle, $chunk) === FALSE) {
+            $success = FALSE;
+            break;
+          }
+          $total_copied += strlen($chunk);
+        }
+
         fclose($source_handle);
-      }
-      if ($destination_handle) {
         fclose($destination_handle);
+
+        if ($success && ($source_size === 0 || $total_copied >= $source_size)) {
+          return $video_path;
+        }
+
+        $retry_count++;
+        if ($retry_count < $max_retries) {
+          sleep(2);
+        }
       }
+
+      // Copy failed after all retries.
+      @unlink($video_path);
       return NULL;
-    }
-
-    $copied = stream_copy_to_stream($source_handle, $destination_handle);
-    fclose($source_handle);
-    fclose($destination_handle);
-
-    return $copied === FALSE ? NULL : $video_path;
   }
 
   /**

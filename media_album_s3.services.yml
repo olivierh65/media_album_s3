@@ -9,16 +9,19 @@ services:
       - { name: stream_wrapper, scheme: albumav }
   media_album_s3.album_access:
     class: Drupal\media_album_s3\Access\AlbumMediaAccess
-    arguments: ['@entity_type.manager', '@entity_field.manager']
+    arguments: ['@entity_type.manager', '@entity_field.manager', '@media_album_s3.thumbnail_storage']
   media_album_s3.thumbnail_storage:
     class: Drupal\media_album_s3\Service\ThumbnailStorage
     arguments: ['@config.factory']
+  media_album_s3.remote_file_status:
+    class: Drupal\media_album_s3\Service\RemoteFileStatusService
+    arguments: ['@stream_wrapper_manager', '@config.factory', '@s3fs', '@logger.channel.media_album_s3']
   media_album_s3.derivative_generator:
     class: Drupal\media_album_s3\Service\DerivativeGenerator
-    arguments: ['@image.factory', '@file_system', '@stream_wrapper_manager', '@logger.factory']
+    arguments: ['@image.factory', '@file_system', '@stream_wrapper_manager', '@logger.factory', '@media_album_s3.remote_file_status']
   media_album_s3.presigned_url_generator:
     class: Drupal\media_album_s3\Service\PresignedUrlGenerator
     arguments: ['@config.factory']
   media_album_s3.video_thumbnail_generator:
     class: Drupal\media_album_s3\Service\VideoThumbnailGenerator
-    arguments: ['@media_album_s3.thumbnail_storage', '@file_system', '@logger.channel.media_album_s3', '@config.factory']
+    arguments: ['@media_album_s3.thumbnail_storage', '@file_system', '@logger.channel.media_album_s3', '@config.factory', '@media_album_s3.remote_file_status']

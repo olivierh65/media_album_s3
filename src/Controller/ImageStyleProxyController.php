@@ -12,6 +12,7 @@ use Drupal\Core\Session\AccountInterface;
 use Drupal\image\ImageStyleInterface;
 use Drupal\media_album_s3\Access\AlbumMediaAccess;
 use Drupal\media_album_s3\Service\DerivativeGenerator;
+use Drupal\media_album_s3\Service\RemoteFileStatusService;
 use Drupal\media_album_s3\Service\ThumbnailStorage;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\HttpFoundation\Request;
@@ -78,9 +79,16 @@ class ImageStyleProxyController extends ControllerBase {
   protected $mimeTypeGuesser;
 
   /**
+   * The authoritative remote file status service.
+   *
+   * @var \Drupal\media_album_s3\Service\RemoteFileStatusService|null
+   */
+  protected $remoteFileStatus;
+
+  /**
    * Constructs an ImageStyleProxyController object.
    */
-  public function __construct(EntityTypeManagerInterface $entity_type_manager, AlbumMediaAccess $album_access, ThumbnailStorage $thumbnail_storage, FileSystemInterface $file_system, LockBackendInterface $lock, MimeTypeGuesserInterface $mime_type_guesser, DerivativeGenerator $derivative_generator) {
+  public function __construct(EntityTypeManagerInterface $entity_type_manager, AlbumMediaAccess $album_access, ThumbnailStorage $thumbnail_storage, FileSystemInterface $file_system, LockBackendInterface $lock, MimeTypeGuesserInterface $mime_type_guesser, DerivativeGenerator $derivative_generator, ?RemoteFileStatusService $remote_file_status = NULL) {
     $this->entityTypeManager = $entity_type_manager;
     $this->albumAccess = $album_access;
     $this->thumbnailStorage = $thumbnail_storage;
@@ -88,6 +96,7 @@ class ImageStyleProxyController extends ControllerBase {
     $this->lock = $lock;
     $this->mimeTypeGuesser = $mime_type_guesser;
     $this->derivativeGenerator = $derivative_generator;
+    $this->remoteFileStatus = $remote_file_status;
   }
 
   /**
@@ -101,7 +110,8 @@ class ImageStyleProxyController extends ControllerBase {
       $container->get('file_system'),
       $container->get('lock'),
       $container->get('file.mime_type.guesser'),
-      $container->get('media_album_s3.derivative_generator')
+      $container->get('media_album_s3.derivative_generator'),
+      $container->has('media_album_s3.remote_file_status') ? $container->get('media_album_s3.remote_file_status') : NULL
     );
   }
 
@@ -144,7 +154,7 @@ class ImageStyleProxyController extends ControllerBase {
     $this->validateToken($style, $source_uri, $request);
 
     $derivative_uri = $this->thumbnailStorage->getDerivativeUri($style, $source_uri);
-    if (!file_exists($derivative_uri)) {
+    if (!$this->derivativeExists($derivative_uri)) {
       $this->generateDerivative($style, $source_uri, $derivative_uri);
     }
 
@@ -175,7 +185,7 @@ class ImageStyleProxyController extends ControllerBase {
     }
 
     try {
-      if (file_exists($derivative_uri)) {
+      if ($this->derivativeExists($derivative_uri)) {
         return;
       }
 
@@ -195,6 +205,13 @@ class ImageStyleProxyController extends ControllerBase {
    */
   protected function buildResponse(string $uri, Request $request): StreamedResponse {
     $size = @filesize($uri);
+    if ($this->remoteFileStatus !== NULL) {
+      // Prefer the size from the real bucket listing over the s3fs cache.
+      $status = $this->remoteFileStatus->getStatus($uri);
+      if ($status['known']) {
+        $size = $status['size'];
+      }
+    }
     $mime = $this->mimeTypeGuesser->guessMimeType($uri) ?: 'application/octet-stream';
 
     if ($request->isMethod('HEAD')) {
@@ -237,6 +254,21 @@ class ImageStyleProxyController extends ControllerBase {
     ));
 
     return $response;
+  }
+
+  /**
+   * Returns TRUE when the derivative is known to exist.
+   *
+   * The file_exists() function answers from the s3fs metadata cache for remote
+   * derivatives and misses objects uploaded directly to the bucket (or
+   * during an earlier request). An unknown status counts as "not there"
+   * and triggers a regeneration, which is harmless.
+   */
+  protected function derivativeExists(string $uri): bool {
+    if ($this->remoteFileStatus !== NULL) {
+      return $this->remoteFileStatus->exists($uri);
+    }
+    return file_exists($uri);
   }
 
 }
