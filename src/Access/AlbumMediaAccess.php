@@ -78,6 +78,19 @@ class AlbumMediaAccess {
   }
 
   /**
+   * Contrôle d'accès pour un fichier source local private:// (original).
+   *
+   * Contrairement à fileAccess(), aucun schéma imposé, et on considère
+   * les médias référençant le fichier comme SOURCE (pas seulement comme
+   * vignette). Sert au grant hook_file_download des originaux privés
+   * (vidéos/images private:// servies via /system/files/…), qui sinon
+   * répondent 403 même à un utilisateur autorisé sur l'album.
+   */
+  public function sourceFileAccess(FileInterface $file, AccountInterface $account): AccessResultInterface {
+    return $this->doFileAccess($file, $account, FALSE, FALSE);
+  }
+
+  /**
    * Shared file access logic.
    *
    * @param \Drupal\file\FileInterface $file
