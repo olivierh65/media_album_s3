@@ -8,6 +8,12 @@ use Drupal\image\ImageStyleInterface;
 
 /**
  * Resolves where album image and video thumbnails are stored.
+ *
+ * @deprecated Use
+ *   \Drupal\media_album_av_common\Service\DerivativePlacementService
+ *   (media_album_av_common.derivative_placement) in other modules: it
+ *   computes the same URIs with no S3 dependency. This class remains
+ *   for media_album_s3's own generators/proxy internals.
  */
 class ThumbnailStorage {
 
