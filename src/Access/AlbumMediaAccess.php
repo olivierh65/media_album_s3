@@ -91,6 +91,56 @@ class AlbumMediaAccess {
   }
 
   /**
+   * Access verdict for a generated video thumbnail identified by URI only.
+   *
+   * Generated thumbnails may have no file entity (or an entity under the
+   * other scheme's URI), so the file_download hook — which only gets the
+   * requested URI — resolves the producing medias from the URI alone and
+   * then applies the usual media/node rules (unless link-blocked).
+   */
+  public function generatedThumbnailAccess(string $uri, AccountInterface $account): AccessResultInterface {
+    $media_list = $this->findMediaByGeneratedThumbnailUri($uri);
+    if ($media_list === []) {
+      return AccessResult::neutral()->cachePerUser();
+    }
+    if ($account->hasPermission('bypass albumav secure access')) {
+      $result = AccessResult::allowed()->cachePerPermissions();
+      foreach ($media_list as $media) {
+        $result->addCacheableDependency($media);
+      }
+      return $result;
+    }
+    foreach ($media_list as $media) {
+      $access = $media->access('view', $account, TRUE);
+      if ($access->isAllowed()) {
+        return AccessResult::allowed()
+          ->addCacheableDependency($media)
+          ->cachePerUser();
+      }
+    }
+    foreach ($media_list as $media) {
+      if ($this->isBlockedByAlbumLink((int) $media->id(), $account)) {
+        continue;
+      }
+      foreach ($this->findReferencingNodes((int) $media->id()) as $node) {
+        $access = $node->access('view', $account, TRUE);
+        if ($access->isAllowed()) {
+          return AccessResult::allowed()
+            ->addCacheableDependency($media)
+            ->addCacheableDependency($node)
+            ->cachePerUser();
+        }
+      }
+    }
+    $result = AccessResult::forbidden('Aucun média ou album visible pour cette vignette.')
+      ->cachePerUser();
+    foreach ($media_list as $media) {
+      $result->addCacheableDependency($media);
+    }
+    return $result;
+  }
+
+  /**
    * Shared file access logic.
    *
    * @param \Drupal\file\FileInterface $file
@@ -342,11 +392,30 @@ class AlbumMediaAccess {
    *   Médias référençant la vidéo source de cette vignette.
    */
   protected function findMediaByGeneratedThumbnail(FileInterface $file): array {
+    return $this->findMediaByGeneratedThumbnailUri($file->getFileUri());
+  }
+
+  /**
+   * Same resolution as findMediaByGeneratedThumbnail(), starting from a URI.
+   *
+   * Used when no file entity exists for the requested thumbnail (local
+   * private:// generation may not create one, or it lives under the
+   * other scheme's URI). Candidate comparison is scheme-insensitive:
+   * the computed thumbnail URI uses the album's configured storage
+   * (albumav://thumbnails/… vs private://albumav_thumbnails/…) while the
+   * requested URI may be the other variant.
+   *
+   * @param string $uri
+   *   Requested generated thumbnail URI.
+   *
+   * @return \Drupal\media\MediaInterface[]
+   *   Medias referencing a source file that produces this thumbnail.
+   */
+  protected function findMediaByGeneratedThumbnailUri(string $uri): array {
     if ($this->thumbnailStorage === NULL) {
       return [];
     }
 
-    $uri = $file->getFileUri();
     $scheme = StreamWrapperManager::getScheme($uri);
     if (!in_array($scheme, ['private', 'albumav'], TRUE)) {
       return [];
@@ -380,11 +449,26 @@ class AlbumMediaAccess {
       }
       foreach ($this->entityTypeManager->getStorage('file')->loadMultiple($fids) as $candidate) {
         try {
-          if ($this->thumbnailStorage->getVideoThumbnailUri($candidate->getFileUri()) !== $uri) {
-            continue;
-          }
+          $computed_uri = $this->thumbnailStorage->getVideoThumbnailUri($candidate->getFileUri());
         }
         catch (\Throwable $e) {
+          continue;
+        }
+        // Scheme- and directory-insensitive comparison: local
+        // (private://albumav_thumbnails/…) and S3
+        // (albumav://thumbnails/…) variants share the same sub-path,
+        // while the computed URI follows the album's configured storage
+        // and the requested one may be the other variant.
+        $normalize = static function (string $u): string {
+          $target = trim((string) StreamWrapperManager::getTarget($u), '/');
+          foreach (['albumav_thumbnails/', 'thumbnails/'] as $prefix) {
+            if (str_starts_with($target, $prefix)) {
+              return substr($target, strlen($prefix));
+            }
+          }
+          return $target;
+        };
+        if ($computed_uri !== $uri && $normalize($computed_uri) !== $normalize($uri)) {
           continue;
         }
         foreach ($this->findReferencingMedia((int) $candidate->id()) as $media) {
