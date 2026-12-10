@@ -169,6 +169,12 @@ function media_album_s3_s3fs_command_params_alter(array &$params) {
  */
 function media_album_s3_file_download($uri) {
   $source_uri = _media_album_s3_local_thumbnail_source_uri($uri);
+  $account = \Drupal::currentUser();
+  \Drupal::logger('media_album_s3')->debug('file_download: uri=@uri source=@source uid=@uid', [
+    '@uri' => $uri,
+    '@source' => $source_uri ?? '(null)',
+    '@uid' => $account->id(),
+  ]);
   if ($source_uri === NULL) {
     return NULL;
   }
@@ -179,16 +185,30 @@ function media_album_s3_file_download($uri) {
   $file = $files ? reset($files) : NULL;
 
   $album_access = \Drupal::service('media_album_s3.album_access');
-  $account = \Drupal::currentUser();
   $allowed = FALSE;
   if ($file) {
-    $allowed = $album_access->thumbnailFileAccess($file, $account)->isAllowed()
-      || $album_access->sourceFileAccess($file, $account)->isAllowed();
+    $thumbnail_allowed = $album_access->thumbnailFileAccess($file, $account)->isAllowed();
+    $source_allowed = $thumbnail_allowed ? FALSE : $album_access->sourceFileAccess($file, $account)->isAllowed();
+    \Drupal::logger('media_album_s3')->debug('file_download: fid=@fid thumbnail=@thumb source=@src', [
+      '@fid' => $file->id(),
+      '@thumb' => $thumbnail_allowed ? '1' : '0',
+      '@src' => $thumbnail_allowed ? 'n/a' : ($source_allowed ? '1' : '0'),
+    ]);
+    $allowed = $thumbnail_allowed || $source_allowed;
+  }
+  else {
+    \Drupal::logger('media_album_s3')->debug('file_download: no file entity for source @source', [
+      '@source' => $source_uri,
+    ]);
   }
   if (!$allowed) {
     // Generated video thumbnail (possibly without any file entity, or
     // under the other scheme): resolve producing medias from the URI.
     $allowed = $album_access->generatedThumbnailAccess($source_uri, $account)->isAllowed();
+    \Drupal::logger('media_album_s3')->debug('file_download: generated-thumbnail verdict=@gen for @source', [
+      '@gen' => $allowed ? '1' : '0',
+      '@source' => $source_uri,
+    ]);
   }
   if (!$allowed) {
     // Abstain rather than veto (-1): media_album_av_common's
