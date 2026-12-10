@@ -191,9 +191,11 @@ function media_album_s3_file_download($uri) {
     $allowed = $album_access->generatedThumbnailAccess($source_uri, $account)->isAllowed();
   }
   if (!$allowed) {
-    // Unknown original file: abstain (core denies by default, other
-    // hooks may still grant). Unknown derivative source: keep denying.
-    return $source_uri === $uri ? NULL : -1;
+    // Abstain rather than veto (-1): media_album_av_common's
+    // hook_file_download grants private:// files under the shared
+    // album-media access rule, and must not be overridden by a deny
+    // here. Core denies by default when nobody grants.
+    return NULL;
   }
 
   $headers = [
