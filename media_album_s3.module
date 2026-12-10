@@ -153,7 +153,14 @@ function media_album_s3_s3fs_command_params_alter(array &$params) {
 }
 
 /**
- * Grants access to album thumbnails stored in private:// or albumav://.
+ * Grants access to album thumbnails stored in private:// or albumav://,
+ * and to album *source* files stored in private://.
+ *
+ * Original private:// files (e.g. a video not on S3) get no grant from
+ * any other hook and answered 403 even for users allowed on the album
+ * and media — e.g. the light-table zoom URL from media-info. For those,
+ * fall back to source-file access (media/album view rights, per-link
+ * restrictions) instead of thumbnail-only access.
  */
 function media_album_s3_file_download($uri) {
   $source_uri = _media_album_s3_local_thumbnail_source_uri($uri);
@@ -166,12 +173,23 @@ function media_album_s3_file_download($uri) {
     ->loadByProperties(['uri' => $source_uri]);
   $file = $files ? reset($files) : NULL;
   if (!$file) {
-    return -1;
+    // Unknown derivative source: keep denying. Unknown original file:
+    // abstain (core denies by default, other hooks may still grant).
+    return $source_uri === $uri ? NULL : -1;
   }
 
-  $access = \Drupal::service('media_album_s3.album_access')
-    ->thumbnailFileAccess($file, \Drupal::currentUser());
-  if (!$access->isAllowed()) {
+  $album_access = \Drupal::service('media_album_s3.album_access');
+  $account = \Drupal::currentUser();
+  $allowed = $album_access->thumbnailFileAccess($file, $account)->isAllowed();
+  if (!$allowed && $source_uri === $uri) {
+    // Original file requested directly (not a derivative): apply the
+    // source-file rules instead of the thumbnail-only ones.
+    $allowed = $album_access->sourceFileAccess($file, $account)->isAllowed();
+    if (!$allowed) {
+      return NULL;
+    }
+  }
+  elseif (!$allowed) {
     return -1;
   }
 
