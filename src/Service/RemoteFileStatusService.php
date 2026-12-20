@@ -2,6 +2,7 @@
 
 namespace Drupal\media_album_s3\Service;
 
+use Aws\S3\Exception\S3Exception;
 use Aws\S3\S3Client;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Site\Settings;
@@ -22,9 +23,10 @@ use Psr\Log\LoggerInterface;
  * objects deleted from the bucket keep being reported as present.
  *
  * This service verifies S3 objects against a real bucket listing
- * (ListObjectsV2). Listings are memoised per directory prefix for the
- * current request, so checking hundreds of files only costs a few API
- * calls. A failed listing is retried a few times for that prefix, then
+ * (ListObjectsV2); getFileStatus() uses a single HeadObject instead when
+ * only one exact file key is in question (duplicate checks). Listings are
+ * memoised per directory prefix for the current request, so checking
+ * hundreds of files only costs a few API calls. A failed listing is retried a few times for that prefix, then
  * reported as "unknown" (exists = NULL) instead of "missing": callers must
  * never take a destructive decision (deleting a media entity, aborting an
  * export...) on an unknown status.
@@ -150,6 +152,69 @@ class RemoteFileStatusService {
     }
     catch (\Throwable $e) {
       return $this->unknownStatus();
+    }
+  }
+
+  /**
+   * Returns the status of one exact file URI, without listing its folder.
+   *
+   * For S3-backed files a HeadObject answers for the exact key in a single
+   * cheap API call, which is enough for callers that only need to know
+   * whether one candidate file is already present (duplicate checks).
+   * A 404 is authoritative ("absent"); any other failure (permissions,
+   * transport, unsupported operation) falls back to the listing-based
+   * getStatus() so the previous behaviour is preserved.
+   *
+   * @param string $uri
+   *   The file URI.
+   *
+   * @return array{exists: bool|null, size: int, is_directory: bool, known: bool}
+   *   The status, in the same shape as getStatus().
+   */
+  public function getFileStatus(string $uri): array {
+    $uri = trim($uri);
+    // Directories have no exact object key: keep the listing-based logic.
+    if ($uri === '' || str_ends_with($uri, '/')) {
+      return $this->getStatus($uri);
+    }
+
+    try {
+      $wrapper = $this->streamWrapperManager->getViaUri($uri);
+    }
+    catch (\Throwable $e) {
+      $wrapper = NULL;
+    }
+    if (!$wrapper instanceof S3fsStream) {
+      return $this->getStatus($uri);
+    }
+
+    $key = $this->getS3Key($uri);
+    if ($key === NULL || $key === '') {
+      return $this->unknownStatus();
+    }
+
+    try {
+      $result = $this->getS3Client()->headObject([
+        'Bucket' => $this->configFactory->get('s3fs.settings')->get('bucket'),
+        'Key' => $key,
+      ]);
+      return [
+        'exists' => TRUE,
+        'size' => (int) ($result['ContentLength'] ?? 0),
+        'is_directory' => FALSE,
+        'known' => TRUE,
+      ];
+    }
+    catch (\Throwable $e) {
+      if ($e instanceof S3Exception && $e->getStatusCode() === 404) {
+        return [
+          'exists' => FALSE,
+          'size' => 0,
+          'is_directory' => FALSE,
+          'known' => TRUE,
+        ];
+      }
+      return $this->getS3Status($uri);
     }
   }
 
