@@ -214,6 +214,81 @@ class PresignedUrlGenerator {
   }
 
   /**
+   * Télécharge un objet albumav:// complet vers un fichier local.
+   *
+   * Stream S3 direct (GetObject sans Range, body lu par chunks) : contourne
+   * le cache de métadonnées s3fs, qui peut ignorer un objet présent dans le
+   * bucket, et ne charge jamais le fichier entier en mémoire. Utilisé par
+   * les traitements différés quand la copie via le wrapper échoue.
+   *
+   * @return bool
+   *   TRUE quand le fichier local a été écrit complètement.
+   */
+  public function downloadToFile(string $uri, string $dest_path): bool {
+    if (StreamWrapperManager::getScheme($uri) !== AlbumsStream::SCHEME) {
+      return FALSE;
+    }
+    $out = NULL;
+    $success = FALSE;
+    try {
+      $config = $this->configFactory->get('s3fs.settings')->get() ?: [];
+      /** @var \Drupal\s3fs\S3fsService $s3fs */
+      $s3fs = \Drupal::service('s3fs');
+      $client = $s3fs->getAmazonS3Client($config);
+      $bucket = $config['bucket'] ?? '';
+      if (!$bucket) {
+        return FALSE;
+      }
+      $key = $this->uriToKey($uri, $config);
+      if ($key === NULL) {
+        return FALSE;
+      }
+      $result = $client->getObject([
+        'Bucket' => $bucket,
+        'Key' => $key,
+        '@http' => ['stream' => TRUE],
+      ]);
+      $body = $result->get('Body');
+      $out = @fopen($dest_path, 'wb');
+      if (!$out) {
+        return FALSE;
+      }
+      while (!$body->eof()) {
+        $chunk = $body->read(1024 * 1024);
+        if ($chunk === '') {
+          break;
+        }
+        $offset = 0;
+        $length = strlen($chunk);
+        while ($offset < $length) {
+          $written = fwrite($out, substr($chunk, $offset));
+          if ($written === FALSE || $written === 0) {
+            return FALSE;
+          }
+          $offset += $written;
+        }
+      }
+      $success = TRUE;
+      return TRUE;
+    }
+    catch (\Throwable $e) {
+      \Drupal::logger('media_album_s3')->warning('downloadToFile failed for @uri: @m', [
+        '@uri' => $uri,
+        '@m' => $e->getMessage(),
+      ]);
+      return FALSE;
+    }
+    finally {
+      if (is_resource($out)) {
+        fclose($out);
+      }
+      if (!$success) {
+        @unlink($dest_path);
+      }
+    }
+  }
+
+  /**
    * Convertit un URI albumav:// en clé S3 (même logique que le wrapper).
    */
   protected function uriToKey(string $uri, array $config): ?string {
