@@ -153,21 +153,21 @@ function media_album_s3_s3fs_command_params_alter(array &$params) {
 }
 
 /**
- * Grants access to album thumbnails stored in private:// or albumav://,
- * to derivatives of album source files, and to album *source* files
- * stored in private://.
+ * Grants access to albumav:// album files and their derivatives.
  *
- * Original private:// files (e.g. a video not on S3) get no grant from
- * any other hook and answered 403 even for users allowed on the album
- * and media — e.g. the light-table zoom URL from media-info. Style
- * derivatives of private originals (photos) likewise failed: the
- * thumbnail-only rules never match a source file. And generated video
- * thumbnails may have no file entity at all, or one under the other
- * scheme's URI. Resolution chain, first match wins:
- * thumbnail rules → source-file rules → generated-thumbnail-by-URI
- * rules (media/album view rights, per-link restrictions).
+ * Original albumav:// files, style derivatives of album sources and
+ * generated video thumbnails (which may have no file entity at all, or one
+ * under the other scheme's URI) are resolved here. Resolution chain, first
+ * match wins: thumbnail rules → source-file rules → generated-thumbnail-by-
+ * URI rules (media/album view rights, per-link restrictions).
+ *
+ * private:// files and their derivatives are NOT handled here: they belong
+ * to media_album_av_common's hook_file_download.
  */
 function media_album_s3_file_download($uri) {
+  if (StreamWrapperManager::getScheme($uri) !== 'albumav') {
+    return NULL;
+  }
   $source_uri = _media_album_s3_local_thumbnail_source_uri($uri);
   $account = \Drupal::currentUser();
   \Drupal::logger('media_album_s3')->debug('file_download: uri=@uri source=@source uid=@uid', [
