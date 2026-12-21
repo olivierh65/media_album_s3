@@ -222,7 +222,12 @@ class ImageStyleProxyController extends ControllerBase {
     $mtime = @filemtime($uri) ?: time();
     $etag = '"' . hash('sha256', $uri . ':' . $size . ':' . $mtime) . '"';
     $last_modified = (new \DateTimeImmutable())->setTimestamp($mtime);
-    $cache_control = 'private, max-age=86400, must-revalidate';
+    $max_age = 86400;
+    $cache_control = 'private, max-age=' . $max_age . ', must-revalidate';
+    // Without an Expires header, Drupal sets one in the past for responses it
+    // considers uncacheable. Cache-Control wins per RFC, but keep the two
+    // headers consistent.
+    $expires = (new \DateTimeImmutable())->modify('+' . $max_age . ' seconds');
 
     $if_none_match = trim((string) $request->headers->get('If-None-Match'));
     if ($if_none_match !== '') {
@@ -237,6 +242,7 @@ class ImageStyleProxyController extends ControllerBase {
             'Cache-Control' => $cache_control,
           ]);
           $not_modified->setLastModified($last_modified);
+          $not_modified->setExpires($expires);
           return $not_modified;
         }
       }
@@ -271,6 +277,7 @@ class ImageStyleProxyController extends ControllerBase {
     $response->headers->set('Cache-Control', $cache_control);
     $response->headers->set('ETag', $etag);
     $response->setLastModified($last_modified);
+    $response->setExpires($expires);
     $response->headers->set('X-Robots-Tag', 'noindex, nofollow');
     if ($size !== FALSE) {
       $response->headers->set('Content-Length', (string) $size);
