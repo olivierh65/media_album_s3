@@ -16,6 +16,7 @@ use Drupal\media_album_s3\Service\RemoteFileStatusService;
 use Drupal\media_album_s3\Service\ThumbnailStorage;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\ResponseHeaderBag;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
@@ -203,7 +204,7 @@ class ImageStyleProxyController extends ControllerBase {
   /**
    * Builds the streamed response for a derivative.
    */
-  protected function buildResponse(string $uri, Request $request): StreamedResponse {
+  protected function buildResponse(string $uri, Request $request): Response {
     $size = @filesize($uri);
     if ($this->remoteFileStatus !== NULL) {
       // Prefer the size from the real bucket listing over the s3fs cache.
@@ -213,6 +214,33 @@ class ImageStyleProxyController extends ControllerBase {
       }
     }
     $mime = $this->mimeTypeGuesser->guessMimeType($uri) ?: 'application/octet-stream';
+
+    // A derivative is immutable for a given style and source file: a long
+    // private cache with a strong validator lets the browser reuse it instead
+    // of re-downloading it (and bootstrapping PHP) on every light-table
+    // refresh. Revalidation (304) stays cheap once max-age has expired.
+    $mtime = @filemtime($uri) ?: time();
+    $etag = '"' . hash('sha256', $uri . ':' . $size . ':' . $mtime) . '"';
+    $last_modified = (new \DateTimeImmutable())->setTimestamp($mtime);
+    $cache_control = 'private, max-age=86400, must-revalidate';
+
+    $if_none_match = trim((string) $request->headers->get('If-None-Match'));
+    if ($if_none_match !== '') {
+      foreach (explode(',', $if_none_match) as $candidate) {
+        $candidate = trim($candidate);
+        if (str_starts_with($candidate, 'W/')) {
+          $candidate = substr($candidate, 2);
+        }
+        if ($candidate === '*' || $candidate === $etag) {
+          $not_modified = new Response('', 304, [
+            'ETag' => $etag,
+            'Cache-Control' => $cache_control,
+          ]);
+          $not_modified->setLastModified($last_modified);
+          return $not_modified;
+        }
+      }
+    }
 
     if ($request->isMethod('HEAD')) {
       $response = new StreamedResponse(NULL, 200);
@@ -240,7 +268,9 @@ class ImageStyleProxyController extends ControllerBase {
     }
 
     $response->headers->set('Content-Type', $mime);
-    $response->headers->set('Cache-Control', 'private, max-age=0, must-revalidate');
+    $response->headers->set('Cache-Control', $cache_control);
+    $response->headers->set('ETag', $etag);
+    $response->setLastModified($last_modified);
     $response->headers->set('X-Robots-Tag', 'noindex, nofollow');
     if ($size !== FALSE) {
       $response->headers->set('Content-Length', (string) $size);
