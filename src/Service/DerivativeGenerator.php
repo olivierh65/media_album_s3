@@ -107,6 +107,50 @@ class DerivativeGenerator {
   }
 
   /**
+   * Generates a derivative from a local source file.
+   *
+   * Same policy as generate(), but the source is a readable local path
+   * (e.g. the uploaded temporary file) instead of a stream-wrapper URI:
+   * the original never has to be read back from remote storage.
+   *
+   * @param \Drupal\image\ImageStyleInterface $style
+   *   The image style.
+   * @param string $local_path
+   *   Local readable source file.
+   * @param string $derivative_uri
+   *   The destination URI.
+   *
+   * @return bool
+   *   TRUE when the derivative exists after generation, FALSE otherwise.
+   */
+  public function generateFromLocal(ImageStyleInterface $style, string $local_path, string $derivative_uri): bool {
+    if (!is_file($local_path) || !is_readable($local_path)) {
+      return FALSE;
+    }
+    if ($this->derivativeExists($derivative_uri)) {
+      return TRUE;
+    }
+
+    try {
+      if ($style->createDerivative($local_path, $derivative_uri)) {
+        return TRUE;
+      }
+    }
+    catch (\Throwable $e) {
+      $this->loggerFactory->get('media_album_s3')->debug(
+        'ImageStyle::createDerivative() failed for local @source (@derivative): @message. Falling back to generation without chmod.',
+        [
+          '@source' => $local_path,
+          '@derivative' => $derivative_uri,
+          '@message' => $e->getMessage(),
+        ]
+      );
+    }
+
+    return $this->createWithoutChmod($style, $local_path, $derivative_uri);
+  }
+
+  /**
    * Creates a derivative without forcing chmod on the destination directory.
    *
    * Same logic as ImageStyle::createDerivative(), except the destination
