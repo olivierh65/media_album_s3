@@ -1,11 +1,10 @@
 name: Media Album S3
 type: module
-description: 'Module to implement StreamWrapper (albumav://" scheme) for S3 storage.'
+description: 'Defines the albumav:// stream wrapper backed by S3 (s3fs).'
 core_version_requirement: ^10 || ^11
 package: Custom
 config_devel:
 dependencies:
   - drupal:file
   - drupal:image
-  - drupal:media
   - drupal:s3fs

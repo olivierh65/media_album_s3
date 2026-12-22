@@ -7,7 +7,6 @@ use Drupal\Core\StreamWrapper\StreamWrapperInterface;
 use Drupal\Core\StreamWrapper\StreamWrapperManager;
 use Drupal\Core\Url;
 use Drupal\image\Controller\ImageStyleDownloadController;
-use Drupal\media_album_s3\Service\ThumbnailStorage;
 use Drupal\s3fs\StreamWrapper\S3fsStream;
 
 /**
@@ -25,6 +24,14 @@ class AlbumsStream extends S3fsStream {
    * Ne pas confondre avec le préfixe de clé S3 : voir keyPrefix().
    */
   const SCHEME = 'albumav';
+
+  /**
+   * Prefix used by generated thumbnails stored on S3.
+   *
+   * Kept in sync with DerivativePlacementService::S3_THUMBNAIL_DIRECTORY
+   * (media_album_av_common): the wrapper must not depend on that module.
+   */
+  const THUMBNAIL_DIRECTORY = 'thumbnails';
 
   /**
    * Returns the S3 key prefix for this scheme.
@@ -113,7 +120,7 @@ class AlbumsStream extends S3fsStream {
       // Thumbnails stored on S3 live under the "thumbnails" prefix. Image
       // style derivatives look like:
       // [thumbnails/]styles/{style}/albumav/{source target}.
-      $offset = ($parts[0] ?? '') === ThumbnailStorage::S3_THUMBNAIL_DIRECTORY ? 1 : 0;
+      $offset = ($parts[0] ?? '') === self::THUMBNAIL_DIRECTORY ? 1 : 0;
       if (($parts[$offset] ?? '') === 'styles' && ($parts[$offset + 2] ?? '') === self::SCHEME) {
         $style = $parts[$offset + 1] ?? '';
         if ($style === '') {
@@ -133,8 +140,12 @@ class AlbumsStream extends S3fsStream {
         }
 
         if ($file) {
+          // Delivery routes belong to media_album_av (album access rules):
+          // only route names are referenced here, never its classes, so this
+          // module stays autonomous. Url::fromRoute() throws when that module
+          // is absent, and the catch below returns '' (no external URL).
           return Url::fromRoute(
-            'media_album_s3.style_proxy',
+            'media_album_av.style_proxy',
             ['image_style' => $style, 'fid' => $file->id()],
             ['absolute' => TRUE]
           )->toString();
@@ -146,7 +157,7 @@ class AlbumsStream extends S3fsStream {
       $file = $this->loadFileByUri($uri);
       if ($file) {
         return Url::fromRoute(
-          'media_album_s3.file_proxy',
+          'media_album_av.file_proxy',
           ['fid' => $file->id()],
           ['absolute' => TRUE]
         )->toString();
